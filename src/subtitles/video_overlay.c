@@ -53,23 +53,15 @@ video_subtitles_lavc(media_pipe_t *mp, media_buf_t *mb,
   avpkt.data = mb->mb_data;
   avpkt.size = mb->mb_size;
 
-  vo = calloc(1, sizeof(video_overlay_t));
-  vo->vo_type = VO_TIMED_FLUSH;
-  vo->vo_start = mb->mb_pts;
-  video_overlay_enqueue(mp, vo);
-
   if(avcodec_decode_subtitle2(ctx, &sub, &got_sub, &avpkt) < 1 || !got_sub)
     return;
 
-  if(sub.num_rects == 0)
-  {
-    // Flush screen
-    vo = calloc(1, sizeof(video_overlay_t));
-    vo->vo_type = VO_TIMED_FLUSH;
-    vo->vo_start = mb->mb_pts + sub.start_display_time * 1000;
-    video_overlay_enqueue(mp, vo);
-  }
-  else
+  vo = calloc(1, sizeof(video_overlay_t));
+  vo->vo_type = VO_TIMED_FLUSH;
+  vo->vo_start = mb->mb_pts + (int64_t)sub.start_display_time * 1000LL;
+  video_overlay_enqueue(mp, vo);
+
+  if(sub.num_rects > 0)
   {
 
     for(i = 0; i < sub.num_rects; i++) {
@@ -80,16 +72,19 @@ video_subtitles_lavc(media_pipe_t *mp, media_buf_t *mb,
       case SUBTITLE_BITMAP:
 		vo = calloc(1, sizeof(video_overlay_t));
 
-		vo->vo_start = mb->mb_pts + sub.start_display_time * 1000;
-		vo->vo_stop  = mb->mb_pts + sub.end_display_time * 1000;
+		vo->vo_start = mb->mb_pts + (int64_t)sub.start_display_time * 1000LL;
+		if(sub.end_display_time == UINT32_MAX || sub.end_display_time == 0)
+		  vo->vo_stop = PTS_UNSET;
+		else
+		  vo->vo_stop = mb->mb_pts + (int64_t)sub.end_display_time * 1000LL;
 
-		vo->vo_canvas_width  = ctx->width ? ctx->width : 720;
-		vo->vo_canvas_height = ctx->height ? ctx->height : 576;
+		vo->vo_canvas_width  = ctx->width ? ctx->width : 1920;
+		vo->vo_canvas_height = ctx->height ? ctx->height : 1080;
 
 		vo->vo_x = r->x;
 		vo->vo_y = r->y;
 
-		vo->vo_pixmap = pixmap_create(r->w, r->h, PIXMAP_BGR32, 0);
+		vo->vo_pixmap = pixmap_create(r->w, r->h, PIXMAP_RGBA, 0);
 
 		if(vo->vo_pixmap == NULL) {
 		  free(vo);
@@ -99,16 +94,21 @@ video_subtitles_lavc(media_pipe_t *mp, media_buf_t *mb,
 		/*
 		 * In modern FFmpeg, AVPicture was completely removed and AVSubtitleRect
 		 * defines data[4] and linesize[4] directly at the struct root.
-		 * data[0] contains the paletted bitmap indices and data[1] holds the 32-bit CLUT.
+		 * data[0] contains the paletted bitmap indices and data[1] holds the 32-bit CLUT
+		 * in native 0xAARRGGBB order. Convert to RGBA bytes (0xRRGGBBAA on BE, 0xAABBGGRR on LE).
 		 */
 		const uint8_t *src = r->data[0];
 		const uint32_t *clut = (uint32_t *)r->data[1];
 
 		for(y = 0; y < r->h; y++) {
-		  uint32_t *dst = (uint32_t *)(vo->vo_pixmap->pm_data +
-						   y * vo->vo_pixmap->pm_linesize);
-		  for(x = 0; x < r->w; x++)
-			*dst++ = clut[src[x]];
+		  uint8_t *dst = vo->vo_pixmap->pm_data + y * vo->vo_pixmap->pm_linesize;
+		  for(x = 0; x < r->w; x++) {
+		    uint32_t c = clut[src[x]];
+		    *dst++ = (uint8_t)((c >> 16) & 0xFF);
+		    *dst++ = (uint8_t)((c >>  8) & 0xFF);
+		    *dst++ = (uint8_t)( c        & 0xFF);
+		    *dst++ = (uint8_t)((c >> 24) & 0xFF);
+		  }
 
 		  src += r->linesize[0];
 		}

@@ -21,6 +21,9 @@ AUDIO_DECODERS = aac,aac_latm,mp3,mp3float,mp2,mp1,ac3,eac3,dca,truehd,mlp,flac,
 # Software Video & Image Decoders (including modern HEVC, AV1, VP8, and VP9)
 VIDEO_DECODERS = h264,mpeg2video,mpeg1video,mpeg4,vp8,vp9,mjpeg,png,flv,dvvideo,wmv1,wmv2,wmv3,vc1,gif,webp,tiff,bmp,dds,hevc,av1
 
+# Software Subtitle Decoders (Blu-ray PGS, DVB, DVD/VobSub, SRT, ASS/SSA, WebVTT, mov_text)
+SUBTITLE_DECODERS = pgssub,dvbsub,dvdsub,subrip,srt,ass,ssa,webvtt,movtext
+
 # Container Demuxers
 DEMUXERS = matroska,mov,avi,asf,mpegps,mpegts,mpegvideo,flv,ogg,wav,aac,mp3,ac3,eac3,dts,flac,ape,wv,tta,tak,shorten,rm,image2,image2pipe,gif,rawvideo,h264,hevc,m4v,vc1,srt,ass,webvtt,subviewer,av1,mlp,truehd,ivf,dv
 
@@ -68,7 +71,7 @@ $(FFMPEG_BUILD_DIR)/config.h:
 		--enable-avutil \
 		--enable-swscale \
 		--enable-swresample \
-		--enable-decoder=$(AUDIO_DECODERS),$(VIDEO_DECODERS) \
+		--enable-decoder=$(AUDIO_DECODERS),$(VIDEO_DECODERS),$(SUBTITLE_DECODERS) \
 		--enable-demuxer=$(DEMUXERS) \
 		--enable-parser=$(PARSERS) \
 		--enable-protocol=file \

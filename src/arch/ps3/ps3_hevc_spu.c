@@ -410,8 +410,14 @@ static void dispatch_and_wait(ps3_hevc_spu_pool_t *pool, int count)
 
   for (int i = 0; i < count; i++) {
     sys_event_t ev;
-    if (sysEventQueueReceive(pool->event_q, &ev, 0) == 0)
+    s32 rc = sysEventQueueReceive(pool->event_q, &ev, 5000000ULL);
+    if (rc == 0) {
       pool->total_ticks += (uint32_t)ev.data_3;
+    } else {
+      TRACE(TRACE_ERROR, "PS3_HEVC", "Pixel SPU event timeout/err=%d (%d/%d cmd=%u)",
+            (int)rc, i, count, (unsigned)pool->jobs[0].cmd);
+      break;
+    }
   }
 
   __asm__ volatile("sync" ::: "memory");

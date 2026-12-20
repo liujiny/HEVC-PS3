@@ -18,6 +18,7 @@
  *  For more information, contact andreas@lonelycoder.com
  */
 
+#include <errno.h>
 #include <unistd.h>
 
 #include <libavformat/avio.h>
@@ -33,7 +34,12 @@ static int
 fa_libav_read(void *opaque, uint8_t *buf, int size)
 {
   fa_handle_t *fh = opaque;
-  return fa_read(fh, buf, size);
+  int r = fa_read(fh, buf, size);
+  if(r == 0)
+    return AVERROR_EOF;
+  if(r < 0)
+    return AVERROR(EIO);
+  return r;
 }
 
 

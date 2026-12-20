@@ -183,9 +183,9 @@ static void mallocsetup(void)
   hts_lwmutex_init(&mutex);
 
   sys_mem_addr_t addr = 0;
-  int size = MB(80);
+  int size = MB(72);
 
-  /* Attempt primary 80MB allocation, leaving 120MB+ for hardware video decoding & zero-copy pools */
+  /* Attempt primary 72MB allocation, leaving extra GameOS RAM for 4-slot 1080p CELL_POOL */
   s32 r = sysMemoryAllocate(size, SYS_MEMORY_PAGE_SIZE_1M, &addr);
   if(r != 0) {
     size = MB(64);

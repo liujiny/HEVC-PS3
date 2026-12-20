@@ -199,6 +199,8 @@ static void cell_pool_unref_locked(hevc_cell_pool_t *p)
   hts_mutex_unlock(&p->lock);
   if (p->mem != NULL) {
     __asm__ volatile("sync" ::: "memory");
+    /* Allow any in-flight RSX frame to finish sampling DMA1 memory if unref'd off GLW thread */
+    usleep(50000);
     gcmUnmapEaIoAddress(p->mem);
     sysMemoryFree(p->sys_addr);
   }
@@ -1258,6 +1260,7 @@ static void ps3_hevc_close(media_codec_t *mc)
   if (mc->ctx != NULL) {
     ff_ps3_hevc_attach(mc->ctx, NULL, NULL);
     ff_ps3_hevc_attach_recon(mc->ctx, NULL, NULL);
+    ff_ps3_hevc_attach_ent(mc->ctx, NULL, NULL);
   }
 
   if (hd->async_init) {

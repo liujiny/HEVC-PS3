@@ -1428,9 +1428,44 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
 #define ROUND_UP(p, round) ((p + round - 1) & ~(round - 1))
 
   size_t allocsize = ROUND_UP(dec_attr.mem_size, 1024*1024);
-  u32 taddr;
+  u32 taddr = 0;
+  int alloc_rc = Lv2Syscall3(348, allocsize, 0x400, (u64)&taddr);
 
-  if(Lv2Syscall3(348, allocsize, 0x400, (u64)&taddr)) {
+  if(alloc_rc != 0 && mc->codec_id == AV_CODEC_ID_H264) {
+    static const int fallback_levels[] = { 41, 40, 32, 31 };
+    int min_lvl = (mcp != NULL && mcp->level > 0 && mcp->level < 42) ? mcp->level : 40;
+    for(size_t fi = 0; fi < sizeof(fallback_levels) / sizeof(fallback_levels[0]); fi++) {
+      int lvl = fallback_levels[fi];
+      if(lvl < min_lvl && lvl < 40)
+        continue;
+      vdecType try_type = dec_type;
+      vdecAttr try_attr;
+      try_type.profile_level = lvl;
+      if(vdec_query_attr(&try_type, &try_attr) != 0)
+        continue;
+      size_t try_sz = ROUND_UP(try_attr.mem_size, 1024*1024);
+      if(try_sz >= allocsize)
+        continue;
+      if(Lv2Syscall3(348, try_sz, 0x400, (u64)&taddr) == 0) {
+        dec_type = try_type;
+        dec_attr = try_attr;
+        allocsize = try_sz;
+        alloc_rc = 0;
+        TRACE(TRACE_INFO, "VDEC", "Cell-h264 fallback succeeded at level %d (%u bytes)",
+              lvl, (unsigned)dec_attr.mem_size);
+        break;
+      }
+    }
+  }
+
+  if(alloc_rc != 0) {
+    struct {
+      uint32_t total;
+      uint32_t avail;
+    } mi_sys = { 0, 0 };
+    Lv2Syscall1(352, (uint64_t)(uintptr_t)&mi_sys);
+    TRACE(TRACE_ERROR, "VDEC", "Unable to allocate %u bytes for Cell codec (sysfree=%uMB)",
+          (unsigned)dec_attr.mem_size, (unsigned)(mi_sys.avail >> 20));
     notify_add(mp->mp_prop_notifications, NOTIFY_WARNING, NULL, 10,
 	       _("Unable to open Cell codec. Unable to allocate %d bytes of RAM"), dec_attr.mem_size);
     free(vdd);

@@ -1109,8 +1109,8 @@ static inline void hevc_note_output_frame(ps3_hevc_dec_t *hd, const AVFrame *fra
   }
 }
 
-static void hevc_apply_drift_policy(ps3_hevc_dec_t *hd, AVCodecContext *ctx,
-                                    const media_pipe_t *mp, const media_buf_t *mb)
+static int hevc_apply_drift_policy(ps3_hevc_dec_t *hd, AVCodecContext *ctx,
+                                   const media_pipe_t *mp, const media_buf_t *mb)
 {
   /* Always keep SPU async deblocking + SAO enabled so P/B-ref frames never
    * accumulate blocky artifacts; skipping happens cleanly at NAL/slice level. */
@@ -1123,7 +1123,7 @@ static void hevc_apply_drift_policy(ps3_hevc_dec_t *hd, AVCodecContext *ctx,
     hd->key_seek_pkts       = 0;
     hd->key_cooldown        = 0;
     ctx->skip_frame         = AVDISCARD_DEFAULT;
-    return;
+    return 0;
   }
 
   if (hd->key_cooldown > 0)
@@ -1203,23 +1203,40 @@ static void hevc_apply_drift_policy(ps3_hevc_dec_t *hd, AVCodecContext *ctx,
   }
 
   if (hd->key_seek_active) {
-    hd->key_seek_pkts++;
-    if (hd->key_seek_pkts > 120) {
-      hd->key_seek_active = 0;
-      hd->key_seek_pkts   = 0;
-      hd->key_cooldown    = 400;
-      ctx->skip_frame     = AVDISCARD_NONREF;
-      hd->pkts_without_output++;
-    } else {
-      ctx->skip_frame = AVDISCARD_NONKEY;
-      hd->pkts_without_output++;
+    int is_key = (mb->mb_keyframe != 0) || ((mb->mb_pkt.flags & AV_PKT_FLAG_KEY) != 0);
+    if (is_key) {
+      /* Found next IRAP keyframe: flush stale DPB cleanly and resume full decode
+       * with a fresh warmup window so the new GOP outputs frames & updates PTS. */
+      ps3_hevc_wait_async(hd);
+      ps3_hevc_flush_pending(hd, 0);
+      avcodec_flush_buffers(ctx);
+      hd->key_seek_active     = 0;
+      hd->key_seek_pkts       = 0;
+      hd->attempt_framedrops  = 0;
+      hd->pkts_without_output = 0;
+      hd->stat_warmup_frames  = 0;
+      hd->key_cooldown        = 400;
+      ctx->skip_frame         = AVDISCARD_DEFAULT;
+      return 0;
     }
+    hd->key_seek_pkts++;
+    if (hd->key_seek_pkts > 300) {
+      hd->key_seek_active     = 0;
+      hd->key_seek_pkts       = 0;
+      hd->attempt_framedrops  = 0;
+      hd->pkts_without_output = 0;
+      hd->key_cooldown        = 400;
+      ctx->skip_frame         = AVDISCARD_DEFAULT;
+      return 0;
+    }
+    return 1;
   } else if (hd->attempt_framedrops > 0) {
     ctx->skip_frame = AVDISCARD_NONREF;
     hd->pkts_without_output++;
   } else {
     ctx->skip_frame = AVDISCARD_DEFAULT;
   }
+  return 0;
 }
 
 /* ---------- Codec Ops (Movian media_codec_t) ---------- */
@@ -1363,7 +1380,10 @@ static void ps3_hevc_decode(media_codec_t *mc, video_decoder_t *vd,
     return;
   }
 
-  hevc_apply_drift_policy(hd, ctx, mc->mp, mb);
+  if (hevc_apply_drift_policy(hd, ctx, mc->mp, mb)) {
+    hd->stat_skip_frame++;
+    return;
+  }
 
   hevc_copy_mbm_from_mb(&vd->vd_reorder[vd->vd_reorder_ptr], mb);
   mb->mb_pkt.opaque = (void *)(uintptr_t)vd->vd_reorder_ptr;
@@ -1398,6 +1418,9 @@ static void ps3_hevc_decode(media_codec_t *mc, video_decoder_t *vd,
   if (ret < 0 && ret != AVERROR_EOF) {
     if (mq != NULL)
       avgtime_stop(&vd->vd_decode_time, mq->mq_prop_decode_avg, mq->mq_prop_decode_peak);
+    static uint32_t send_err_cnt = 0;
+    if ((send_err_cnt++ & 63u) == 0u)
+      TRACE(TRACE_ERROR, "PS3_HEVC", "avcodec_send_packet failed ret=%d (cnt=%u)", ret, send_err_cnt);
     return;
   }
 

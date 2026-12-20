@@ -76,8 +76,8 @@ CGCOMP		?= $(PS3DEV)/bin/cgcomp
 
 PROG=${BUILDDIR}/movian
 LIB=${BUILDDIR}/libmovian
-OPTFLAGS ?= -mcpu=cell -O2 -flto
-OPTFLAGS_O3 ?= -mcpu=cell -O3 -flto
+OPTFLAGS ?= -mcpu=cell -O2 -flto=auto
+OPTFLAGS_O3 ?= -mcpu=cell -O3 -flto=auto
 ALLDEPS = Makefile $(BUILDDIR)/config.h $(BUILDDIR)/version_git.h $(BUILDDIR)/stamps/ffmpeg.stamp
 
 $(BUILDDIR)/config.h: $(CURDIR)/src/config.h

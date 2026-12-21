@@ -11,7 +11,20 @@
  * Reuses hevc_spu_ls_pix / hevc_spu_ls_dma / hevc_spu_sao_src / hevc_spu_sao_dst
  * so total SPU ELF memory fits comfortably inside 256 KB Local Store.
  *
- * Copyright (C) 2026 Movian Next PS3 Project
+ * Copyright (C) 2026 HEVC-PS3 Project
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -734,6 +747,13 @@ static void __attribute__((optimize("O3"))) mc_filter_qpel_raw(int16_t *dst_tmp,
         } else if (const_off) {
           const uint16_t *r16 = (const uint16_t *)(const void *)row;
           vec_short8 v0 = load_s16x8_pat(r16 - 3, row_off16, row_pat);
+          for (; x + 16 <= w; x += 16) {
+            vec_short8 v1 = load_s16x8_pat(r16 + x + 5,  row_off16, row_pat);
+            vec_short8 v2 = load_s16x8_pat(r16 + x + 13, row_off16, row_pat);
+            *(vec_short8 *)(void *)(dst_tmp + x)     = simd_qpel_h_8px(v0, v1, fh01, fh23, fh45, fh67, rsh_s1);
+            *(vec_short8 *)(void *)(dst_tmp + x + 8) = simd_qpel_h_8px(v1, v2, fh01, fh23, fh45, fh67, rsh_s1);
+            v0 = v2;
+          }
           for (; x < w; x += 8) {
             vec_short8 v1 = load_s16x8_pat(r16 + x + 5, row_off16, row_pat);
             *(vec_short8 *)(void *)(dst_tmp + x) = simd_qpel_h_8px(v0, v1, fh01, fh23, fh45, fh67, rsh_s1);
@@ -2190,14 +2210,31 @@ static void __attribute__((optimize("O3"))) spu_exec_tu(uint8_t *ctb_dst, int ds
       ? ((((uintptr_t)dp0 & 15u) == 0u) ? 0u : ((((uintptr_t)dp0 & 15u) == 8u && (uintptr_t)dp0 >= (uintptr_t)ctb_dst + 8u) ? 1u : 2u))
       : 3u;
     if (align_type == 0u) {
-      for (int y = 0; y < size; y++, rp += size, dp0 += dst_stride_px) {
-        for (int x = 0; x < size; x += 8) {
-          vec_short8 d = *(const vec_short8 *)(const void *)(dp0 + x);
-          vec_short8 r = *(const vec_short8 *)(const void *)(rp + x);
+      if (size >= 16) {
+        for (int y = 0; y < size; y++, rp += size, dp0 += dst_stride_px) {
+          for (int x = 0; x < size; x += 16) {
+            vec_short8 d0 = *(const vec_short8 *)(const void *)(dp0 + x);
+            vec_short8 r0 = *(const vec_short8 *)(const void *)(rp + x);
+            vec_short8 d1 = *(const vec_short8 *)(const void *)(dp0 + x + 8);
+            vec_short8 r1 = *(const vec_short8 *)(const void *)(rp + x + 8);
+            vec_short8 s0 = spu_add(d0, r0);
+            vec_short8 s1 = spu_add(d1, r1);
+            s0 = spu_sel(s0, v_zero_tu, spu_cmpgt(v_zero_tu, s0));
+            s1 = spu_sel(s1, v_zero_tu, spu_cmpgt(v_zero_tu, s1));
+            s0 = spu_sel(s0, v_max_tu,  spu_cmpgt(s0, v_max_tu));
+            s1 = spu_sel(s1, v_max_tu,  spu_cmpgt(s1, v_max_tu));
+            *(vec_short8 *)(void *)(dp0 + x)     = s0;
+            *(vec_short8 *)(void *)(dp0 + x + 8) = s1;
+          }
+        }
+      } else {
+        for (int y = 0; y < size; y++, rp += size, dp0 += dst_stride_px) {
+          vec_short8 d = *(const vec_short8 *)(const void *)dp0;
+          vec_short8 r = *(const vec_short8 *)(const void *)rp;
           vec_short8 sum = spu_add(d, r);
           sum = spu_sel(sum, v_zero_tu, spu_cmpgt(v_zero_tu, sum));
           sum = spu_sel(sum, v_max_tu,  spu_cmpgt(sum, v_max_tu));
-          *(vec_short8 *)(void *)(dp0 + x) = sum;
+          *(vec_short8 *)(void *)dp0 = sum;
         }
       }
     } else if (align_type == 1u) {
@@ -2758,7 +2795,7 @@ static void rec_reader_init(rec_reader_t *r, uint64_t ea, uint32_t total_bytes)
   rec_reader_refill(r);
 }
 
-static int rec_read_bytes(rec_reader_t *r, void *out, uint32_t bytes)
+static int rec_read_bytes_slow(rec_reader_t *r, void *out, uint32_t bytes)
 {
   uint8_t *dst = (uint8_t *)out;
   while (bytes > 0) {
@@ -2774,6 +2811,25 @@ static int rec_read_bytes(rec_reader_t *r, void *out, uint32_t bytes)
     bytes -= take;
   }
   return 0;
+}
+
+static inline int rec_read_u8(rec_reader_t *r, uint8_t *out)
+{
+  if (__builtin_expect(r->pos < r->len, 1)) {
+    *out = hevc_spu_ls_dma[r->pos++];
+    return 0;
+  }
+  return rec_read_bytes_slow(r, out, 1u);
+}
+
+static int rec_read_bytes(rec_reader_t *r, void *out, uint32_t bytes)
+{
+  if (__builtin_expect(r->pos + bytes <= r->len, 1)) {
+    memcpy(out, hevc_spu_ls_dma + r->pos, bytes);
+    r->pos += bytes;
+    return 0;
+  }
+  return rec_read_bytes_slow(r, out, bytes);
 }
 
 /* ---------- Top-Level Wavefront Row Reconstruction ---------- */
@@ -2841,7 +2897,7 @@ void hevc_spu_recon_rows(const hevc_spu_job_t *job)
         rec_reader_t rr;
         rec_reader_init(&rr, job->rec_ea + ent->off, ent->bytes);
         uint8_t op;
-        while (rec_read_bytes(&rr, &op, 1) == 0) {
+        while (rec_read_u8(&rr, &op) == 0) {
           if (op == HEVC_REC_OP_END)
             break;
           if (op == HEVC_REC_OP_INTER) {
@@ -2865,7 +2921,7 @@ void hevc_spu_recon_rows(const hevc_spu_job_t *job)
                 spu_dma_get_sync(prog_in, prev_prog_ea, 16u, 0);
                 if (prog_in[0] >= need)
                   break;
-                for (volatile int spin = 0; spin < 32; spin++) {}
+                for (volatile int spin = 0; spin < 256; spin++) {}
               }
               int tx_start = (x0 > 0) ? (x0 - 1) : 0;
               int tx_end = x0 + 2 * ctb_sz;

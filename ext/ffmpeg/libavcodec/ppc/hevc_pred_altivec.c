@@ -5,7 +5,7 @@
  * vertical/near-vertical Angular prediction modes (modes 18..34) for 8-bit
  * and 10-bit pixels.
  *
- * Copyright (c) 2026 Movian Next PS3 Project
+ * Copyright (c) 2026 HEVC-PS3 Project
  *
  * This file is part of FFmpeg.
  *

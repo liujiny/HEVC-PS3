@@ -4,7 +4,7 @@
  * Accelerates 8-bit and 10-bit integer pel copy/bi-avg, 8-tap QPel, and
  * 4-tap Chroma EPel (uni & bi) using 128-bit AltiVec `vec_msum` / `vec_msums`.
  *
- * Copyright (c) 2026 Movian Next PS3 Project
+ * Copyright (c) 2026 HEVC-PS3 Project
  *
  * This file is part of FFmpeg.
  *

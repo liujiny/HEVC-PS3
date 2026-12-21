@@ -1,7 +1,7 @@
 /*
  * PlayStation 3 Cell SPU H.265/HEVC Offload Engine - Shared PPU/SPU ABI
  *
- * Copyright (C) 2026 Movian Next PS3 Project
+ * Copyright (C) 2026 HEVC-PS3 Project
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by

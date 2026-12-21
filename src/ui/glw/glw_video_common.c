@@ -291,20 +291,25 @@ glw_video_compute_blend(glw_video_t *gv, glw_video_surface_t *sa,
 
   if(!interpolation) {
 
-    sa->gvs_duration -= output_duration;
-    if(sa->gvs_pts != PTS_UNSET)
-      sa->gvs_pts += output_duration;
-
-    if(sa->gvs_duration < 0 && sb != NULL) {
-
-      int spill = -sa->gvs_duration;
+    if(sa->gvs_duration >= output_duration) {
+      sa->gvs_duration -= output_duration;
+      if(sa->gvs_pts != PTS_UNSET)
+        sa->gvs_pts += output_duration;
+    } else if(sb != NULL) {
+      int spill = output_duration - sa->gvs_duration;
       sa->gvs_duration = 0;
 
       sb->gvs_duration -= spill;
+      if(sb->gvs_duration < 0)
+        sb->gvs_duration = 0;
       if(sb->gvs_pts != PTS_UNSET)
         sb->gvs_pts += spill;
 
       sa = sb;
+    } else {
+      sa->gvs_duration = 0;
+      if(sa->gvs_pts != PTS_UNSET)
+        sa->gvs_pts += output_duration;
     }
 
     gv->gv_sa = sa;

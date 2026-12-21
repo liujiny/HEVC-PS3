@@ -6,7 +6,20 @@
  * filtering (with pre-SAO horizontal border snapshots), and 10-bit->8-bit
  * Bayer ordered-dithered packing into mapped RSX main-memory surfaces.
  *
- * Copyright (C) 2026 Movian Next PS3 Project
+ * Copyright (C) 2026 HEVC-PS3 Project
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -465,6 +478,7 @@ static void snapshot_sao_hborders(ps3_hevc_spu_pool_t *pool,
                                   const ps3_hevc_spu_frame_desc_t *d)
 {
   const int ctb_size = 1 << d->log2_ctb_size;
+  const int ctb_w    = (int)d->ctb_width;
   const int ctb_h    = (int)d->ctb_height;
   const int num_comp = d->chroma_format_idc ? 3 : 1;
 
@@ -485,6 +499,21 @@ static void snapshot_sao_hborders(ps3_hevc_spu_pool_t *pool,
     uint8_t       *hb     = pool->hborder_buf[c];
 
     for (int ry = 0; ry < ctb_h; ry++) {
+      /* Skip rows where no CTU uses non-zero Edge SAO on this component */
+      int row_needs_edge = 0;
+      const hevc_spu_sao_ctb_t *srow = d->sao_ctbs + (size_t)ry * (size_t)ctb_w;
+      for (int rx = 0; rx < ctb_w; rx++) {
+        const hevc_spu_sao_ctb_t *cs = &srow[rx];
+        if (cs->type_idx[c] == HEVC_SAO_EDGE &&
+            (cs->offset_val[c][0] | cs->offset_val[c][1] |
+             cs->offset_val[c][2] | cs->offset_val[c][3] |
+             cs->offset_val[c][4]) != 0) {
+          row_needs_edge = 1;
+          break;
+        }
+      }
+      if (!row_needs_edge)
+        continue;
       const int y_p = ry * ctb_h_p;
       if (ry > 0 && y_p - 1 < height_p) {
         memcpy(hb + (size_t)(2 * ry) * row_bytes,
@@ -509,6 +538,7 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
   if ((uint32_t)n_spes > d->ctb_height)
     n_spes = (int)d->ctb_height;
 
+  int ctr_s_ready = 0;
   /* 1. Parallel Vertical -> Horizontal Deblocking across up to 6 SPEs */
   if (d->do_deblock && d->deblock_ctbs != NULL) {
     size_t db_bytes = (size_t)ctb_total * sizeof(hevc_spu_deblock_ctb_t);
@@ -524,6 +554,8 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
       memset(pool->filter_ctr_buf, 0, 3u * 128u);
       __asm__ volatile("dcbf 0,%0" :: "r"(pool->filter_ctr_buf) : "memory");
       __asm__ volatile("dcbf 0,%0" :: "r"((uint8_t *)pool->filter_ctr_buf + 128) : "memory");
+      __asm__ volatile("dcbf 0,%0" :: "r"((uint8_t *)pool->filter_ctr_buf + 256) : "memory");
+      ctr_s_ready = 1;
       uint64_t ctr_v_ea = ptr_to_ea(pool->filter_ctr_buf);
       uint64_t ctr_h_ea = ptr_to_ea((uint8_t *)pool->filter_ctr_buf + 128);
 
@@ -581,8 +613,10 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
         ensure_aligned_buf((void **)&pool->filter_ctr_buf, &pool->filter_ctr_cap, 3u * 128u) == 0) {
       snapshot_sao_hborders(pool, d);
       uint8_t *ctr_s_ptr = (uint8_t *)pool->filter_ctr_buf + 256;
-      memset(ctr_s_ptr, 0, 128);
-      __asm__ volatile("dcbf 0,%0" :: "r"(ctr_s_ptr) : "memory");
+      if (!ctr_s_ready) {
+        memset(ctr_s_ptr, 0, 128);
+        __asm__ volatile("dcbf 0,%0" :: "r"(ctr_s_ptr) : "memory");
+      }
       uint64_t ctr_s_ea = ptr_to_ea(ctr_s_ptr);
 
       uint32_t seq_s = ++pool->seq;

@@ -3,7 +3,7 @@
  * (Cell Broadband Engine / PowerPC AltiVec VMX)
  *
  * Copyright (c) Alexandra Hajkova
- * Copyright (c) 2026 Movian Next PS3 Project (8x8/16x16/32x32/DC/DST/dequant/residual)
+ * Copyright (c) 2026 HEVC-PS3 Project (8x8/16x16/32x32/DC/DST/dequant/residual)
  *
  * This file is part of FFmpeg.
  *

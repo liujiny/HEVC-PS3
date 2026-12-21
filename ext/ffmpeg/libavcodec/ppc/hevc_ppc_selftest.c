@@ -6,7 +6,7 @@
  * kernel group is automatically disabled via `ff_hevc_ppc_skip_mask` and
  * reported to Movian diagnostics.
  *
- * Copyright (c) 2026 Movian Next PS3 Project
+ * Copyright (c) 2026 HEVC-PS3 Project
  */
 
 #include <stdint.h>

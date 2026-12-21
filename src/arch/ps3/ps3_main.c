@@ -697,7 +697,7 @@ main(int argc, char **argv)
 #endif
 
   TRACE(TRACE_DEBUG, "SYSTEM", "System version %s", gconf.os_info);
-  TRACE(TRACE_INFO, "BUILD", "Movian-HEVC PS3 build [" __DATE__ " " __TIME__ "] HEVC-SPU-AltiVec-CELL-r40");
+  TRACE(TRACE_INFO, "BUILD", "Movian-HEVC PS3 build [" __DATE__ " " __TIME__ "] HEVC-SPU-AltiVec-CELL-r44");
 
   sys_event_queue_attribute_t attr = {
     .attr_protocol = 2,

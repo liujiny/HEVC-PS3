@@ -1,6 +1,6 @@
 /*
  * Copyright (c) Alexandra Hajkova
- * Copyright (c) 2026 Movian Next PS3 Project
+ * Copyright (c) 2026 HEVC-PS3 Project
  *
  * This file is part of FFmpeg.
  *

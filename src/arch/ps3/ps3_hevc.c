@@ -6,7 +6,20 @@
  * 10-bit->8-bit Bayer dithered packing) writing directly to 1 MB-aligned
  * gcmMapMainMemory ('CELL') textures sampled zero-copy by the RSX GPU.
  *
- * Copyright (C) 2026 Movian Next PS3 Project
+ * Copyright (C) 2026 HEVC-PS3 Project
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +49,7 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r40 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r44 (" __DATE__ " " __TIME__ ")"
 
 /* Registration hooks inside ext/ffmpeg/libavcodec/hevc/hevcdec.c */
 extern void ff_ps3_hevc_attach(AVCodecContext *avctx,
@@ -156,18 +169,19 @@ typedef struct ps3_hevc_dec {
   ps3_hevc_spu_recon_desc_t async_recon;
   int                  async_has_filter;
   ps3_hevc_spu_frame_desc_t async_flt;
-  uint8_t             *async_vbs;
-  size_t               async_vbs_cap;
-  uint8_t             *async_hbs;
-  size_t               async_hbs_cap;
-  int8_t              *async_qpy;
-  size_t               async_qpy_cap;
-  uint8_t             *async_pcm;
-  size_t               async_pcm_cap;
-  hevc_spu_deblock_ctb_t *async_db;
-  size_t               async_db_cap;
-  hevc_spu_sao_ctb_t  *async_sao;
-  size_t               async_sao_cap;
+  uint8_t             *async_vbs[2];
+  size_t               async_vbs_cap[2];
+  uint8_t             *async_hbs[2];
+  size_t               async_hbs_cap[2];
+  int8_t              *async_qpy[2];
+  size_t               async_qpy_cap[2];
+  uint8_t             *async_pcm[2];
+  size_t               async_pcm_cap[2];
+  hevc_spu_deblock_ctb_t *async_db[2];
+  size_t               async_db_cap[2];
+  hevc_spu_sao_ctb_t  *async_sao[2];
+  size_t               async_sao_cap[2];
+  int                  async_buf_idx;
   AVFrame             *async_cur;
   AVFrame             *async_refs[HEVC_REC_MAX_REFS];
   uint32_t             async_num_refs;
@@ -342,9 +356,14 @@ static hevc_cell_slot_t *cell_pool_acquire(ps3_hevc_dec_t *hd, hevc_cell_pool_t 
   if (p == NULL)
     return NULL;
 
+  /* Fast-drop (1x10ms) only when genuinely behind audio (>100ms); otherwise
+   * allow up to 12x25ms (300ms) so vd_hold backpressure after keyframe jumps
+   * doesn't discard valid decoded frames. */
+  const int max_attempts = (hd != NULL && hd->last_drift_ms > 100) ? 1 : 12;
+  const int wait_ms      = (hd != NULL && hd->last_drift_ms > 100) ? 10 : 25;
   const int nslots = p->num_slots;
   hts_mutex_lock(&p->lock);
-  for (int attempt = 0; attempt < 40; attempt++) {
+  for (int attempt = 0; attempt < max_attempts; attempt++) {
     for (int i = 0; i < nslots; i++) {
       int idx = (p->next_rr + i) % nslots;
       if (!p->slots[idx].busy) {
@@ -357,7 +376,7 @@ static hevc_cell_slot_t *cell_pool_acquire(ps3_hevc_dec_t *hd, hevc_cell_pool_t 
     }
     if (hd != NULL)
       hd->stat_cell_waits++;
-    hts_cond_wait_timeout(&p->free_cond, &p->lock, 25);
+    hts_cond_wait_timeout(&p->free_cond, &p->lock, wait_ms);
   }
   hts_mutex_unlock(&p->lock);
   if (hd != NULL)
@@ -367,10 +386,21 @@ static hevc_cell_slot_t *cell_pool_acquire(ps3_hevc_dec_t *hd, hevc_cell_pool_t 
 
 /* ---------- FFmpeg -> Cell SPU Loop-Filter Hook Callback ---------- */
 
+static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *vd,
+                                          AVCodecContext *ctx, AVFrame *frame,
+                                          const media_codec_t *mc,
+                                          const media_buf_meta_t *mbm,
+                                          frame_info_t *out_fi,
+                                          hevc_cell_slot_t **out_slot,
+                                          int64_t *out_dlv_t0);
+
 static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
                                        AVCodecContext *ctx, AVFrame *frame,
                                        const media_codec_t *mc,
-                                       const media_buf_meta_t *mbm);
+                                       const media_buf_meta_t *mbm)
+{
+  (void)ps3_hevc_deliver_frame_mbm_opt(hd, vd, ctx, frame, mc, mbm, NULL, NULL, NULL);
+}
 
 static int copy_async_staging_buf(void **buf, size_t *cap, const void *src, size_t bytes)
 {
@@ -471,6 +501,28 @@ static void ps3_hevc_flush_pending(ps3_hevc_dec_t *hd, int deliver)
   hd->pending_valid = 0;
 }
 
+static int ps3_hevc_pack_pending_defer(ps3_hevc_dec_t *hd,
+                                       video_decoder_t **out_vd,
+                                       frame_info_t *out_fi,
+                                       hevc_cell_slot_t **out_slot,
+                                       int64_t *out_dlv_t0)
+{
+  *out_vd = NULL;
+  *out_slot = NULL;
+  if (hd == NULL || !hd->pending_valid)
+    return 0;
+  video_decoder_t *vd = hd->pending_vd;
+  int deferred = ps3_hevc_deliver_frame_mbm_opt(hd, vd, hd->pending_ctx,
+                                                hd->pending_frame, hd->pending_mc,
+                                                &hd->pending_mbm,
+                                                out_fi, out_slot, out_dlv_t0);
+  if (deferred)
+    *out_vd = vd;
+  av_frame_unref(hd->pending_frame);
+  hd->pending_valid = 0;
+  return deferred;
+}
+
 static void ps3_hevc_spu_filter_cb(void *opaque, const void *raw_desc)
 {
   ps3_hevc_dec_t *hd = (ps3_hevc_dec_t *)opaque;
@@ -493,14 +545,59 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
   if (hd == NULL || hd->spu == NULL)
     return -1;
 
+  /* Double-buffered staging: copy ~450KB filter metadata into the idle slot
+   * BEFORE waiting on async_worker, overlapping 100% with frame N-1 on the SPEs. */
+  int widx = hd->async_buf_idx ^ 1;
+  int has_flt = 0;
+  int staged_ok = 0;
+  ps3_hevc_spu_frame_desc_t flt;
+  memset(&flt, 0, sizeof(flt));
+  if (desc != NULL && desc->async_mode && hd->async_init && desc->has_filter != 0) {
+    has_flt = 1;
+    flt = desc->filter_desc;
+    size_t bs_bytes  = (size_t)flt.bs_width * (size_t)((flt.height >> 2) + 1u);
+    size_t ctb_total = (size_t)flt.ctb_width * (size_t)flt.ctb_height;
+    size_t qpy_bytes = (size_t)(flt.min_cb_width + 1u) * (size_t)((flt.height >> flt.log2_min_cb_size) + 1u);
+    size_t pcm_bytes = (size_t)(flt.min_pu_width + 1u) * (size_t)(flt.min_pu_height + 1u);
+    size_t db_bytes  = ctb_total * sizeof(hevc_spu_deblock_ctb_t);
+    size_t sao_bytes = ctb_total * sizeof(hevc_spu_sao_ctb_t);
+    if (copy_async_staging_buf((void **)&hd->async_vbs[widx], &hd->async_vbs_cap[widx], flt.vertical_bs, bs_bytes) == 0 &&
+        copy_async_staging_buf((void **)&hd->async_hbs[widx], &hd->async_hbs_cap[widx], flt.horizontal_bs, bs_bytes) == 0 &&
+        copy_async_staging_buf((void **)&hd->async_qpy[widx], &hd->async_qpy_cap[widx], flt.qp_y_tab, qpy_bytes) == 0 &&
+        copy_async_staging_buf((void **)&hd->async_pcm[widx], &hd->async_pcm_cap[widx], flt.is_pcm, pcm_bytes) == 0 &&
+        copy_async_staging_buf((void **)&hd->async_db[widx],  &hd->async_db_cap[widx],  flt.deblock_ctbs, db_bytes) == 0 &&
+        copy_async_staging_buf((void **)&hd->async_sao[widx], &hd->async_sao_cap[widx], flt.sao_ctbs, sao_bytes) == 0) {
+      flt.vertical_bs   = hd->async_vbs[widx];
+      flt.horizontal_bs = hd->async_hbs[widx];
+      flt.qp_y_tab      = hd->async_qpy[widx];
+      flt.is_pcm        = hd->async_pcm[widx];
+      flt.deblock_ctbs  = hd->async_db[widx];
+      flt.sao_ctbs      = hd->async_sao[widx];
+      staged_ok = 1;
+    }
+  }
+
   ps3_hevc_wait_async(hd);
-  ps3_hevc_flush_pending(hd, 1);
 
-  if (desc == NULL)
+  /* Pack pending RSX output on the 4 idle Pixel SPEs, but defer video_deliver_frame()
+   * until AFTER signaling async_worker so delivery overlaps frame N recon on SPEs. */
+  video_decoder_t  *def_vd   = NULL;
+  hevc_cell_slot_t *def_slot = NULL;
+  frame_info_t      def_fi;
+  int64_t           def_t0   = 0;
+  int deferred = ps3_hevc_pack_pending_defer(hd, &def_vd, &def_fi, &def_slot, &def_t0);
+
+  if (desc == NULL) {
+    if (deferred) {
+      if (video_deliver_frame(def_vd, &def_fi) != 0)
+        cell_slot_release(def_slot);
+      hd->win_dlv_us += (uint64_t)(arch_get_ts() - def_t0);
+    }
     return 0;
+  }
 
-  if (desc->async_mode && hd->async_init) {
-    /* Retain PPU/DPB frames & snapshot small loop-filter metadata so PPU can start CTU(N+1) */
+  if (desc->async_mode && hd->async_init && (!has_flt || staged_ok)) {
+    /* Retain PPU/DPB frames so PPU can start entropy for frame N+1 immediately */
     uint32_t nrefs = desc->hdr ? desc->hdr->num_refs : 0;
     if (nrefs > HEVC_REC_MAX_REFS)
       nrefs = HEVC_REC_MAX_REFS;
@@ -521,48 +618,31 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
       hd->async_num_refs = i + 1;
     }
 
-    int has_flt = (desc->has_filter != 0);
-    ps3_hevc_spu_frame_desc_t flt;
-    if (has_flt) {
-      flt = desc->filter_desc;
-      size_t bs_bytes  = (size_t)flt.bs_width * (size_t)((flt.height >> 2) + 1u);
-      size_t ctb_total = (size_t)flt.ctb_width * (size_t)flt.ctb_height;
-      size_t qpy_bytes = (size_t)(flt.min_cb_width + 1u) * (size_t)((flt.height >> flt.log2_min_cb_size) + 1u);
-      size_t pcm_bytes = (size_t)(flt.min_pu_width + 1u) * (size_t)(flt.min_pu_height + 1u);
-      size_t db_bytes  = ctb_total * sizeof(hevc_spu_deblock_ctb_t);
-      size_t sao_bytes = ctb_total * sizeof(hevc_spu_sao_ctb_t);
-      if (copy_async_staging_buf((void **)&hd->async_vbs, &hd->async_vbs_cap, flt.vertical_bs, bs_bytes) != 0 ||
-          copy_async_staging_buf((void **)&hd->async_hbs, &hd->async_hbs_cap, flt.horizontal_bs, bs_bytes) != 0 ||
-          copy_async_staging_buf((void **)&hd->async_qpy, &hd->async_qpy_cap, flt.qp_y_tab, qpy_bytes) != 0 ||
-          copy_async_staging_buf((void **)&hd->async_pcm, &hd->async_pcm_cap, flt.is_pcm, pcm_bytes) != 0 ||
-          copy_async_staging_buf((void **)&hd->async_db, &hd->async_db_cap, flt.deblock_ctbs, db_bytes) != 0 ||
-          copy_async_staging_buf((void **)&hd->async_sao, &hd->async_sao_cap, flt.sao_ctbs, sao_bytes) != 0) {
-        av_frame_unref(hd->async_cur);
-        for (uint32_t k = 0; k < hd->async_num_refs; k++)
-          av_frame_unref(hd->async_refs[k]);
-        hd->async_num_refs = 0;
-        goto fallback_sync;
-      }
-      flt.vertical_bs   = hd->async_vbs;
-      flt.horizontal_bs = hd->async_hbs;
-      flt.qp_y_tab      = hd->async_qpy;
-      flt.is_pcm        = hd->async_pcm;
-      flt.deblock_ctbs  = hd->async_db;
-      flt.sao_ctbs      = hd->async_sao;
-    }
-
     hts_mutex_lock(&hd->async_lock);
     hd->async_recon      = *desc;
     hd->async_has_filter = has_flt;
-    if (has_flt)
-      hd->async_flt = flt;
+    if (has_flt) {
+      hd->async_flt     = flt;
+      hd->async_buf_idx = widx;
+    }
     hd->async_has_job = 1;
     hts_cond_signal(&hd->async_req_cond);
     hts_mutex_unlock(&hd->async_lock);
+
+    if (deferred) {
+      if (video_deliver_frame(def_vd, &def_fi) != 0)
+        cell_slot_release(def_slot);
+      hd->win_dlv_us += (uint64_t)(arch_get_ts() - def_t0);
+    }
     return 0;
   }
 
 fallback_sync:;
+  if (deferred) {
+    if (video_deliver_frame(def_vd, &def_fi) != 0)
+      cell_slot_release(def_slot);
+    hd->win_dlv_us += (uint64_t)(arch_get_ts() - def_t0);
+  }
   int64_t t0 = arch_get_ts();
   int r = ps3_hevc_spu_recon_frame(hd->spu, desc);
   hd->win_spu_rec_us += (uint64_t)(arch_get_ts() - t0);
@@ -870,16 +950,19 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
   ff_hevc_ppc_prof.mc_w_cnt   = 0;
 }
 
-static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
-                                       AVCodecContext *ctx, AVFrame *frame,
-                                       const media_codec_t *mc,
-                                       const media_buf_meta_t *mbm)
+static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *vd,
+                                          AVCodecContext *ctx, AVFrame *frame,
+                                          const media_codec_t *mc,
+                                          const media_buf_meta_t *mbm,
+                                          frame_info_t *out_fi,
+                                          hevc_cell_slot_t **out_slot,
+                                          int64_t *out_dlv_t0)
 {
   if (mbm->mbm_skip)
-    return;
+    return 0;
 
   if (frame->width <= 0 || frame->height <= 0)
-    return;
+    return 0;
 
   const int w = frame->width;
   const int h = frame->height;
@@ -1020,17 +1103,26 @@ static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
             frame->linesize[0], frame->linesize[1]);
     }
 
+    if (out_fi != NULL && out_slot != NULL && out_dlv_t0 != NULL) {
+      *out_fi     = fi;
+      *out_slot   = slot;
+      *out_dlv_t0 = dlv_t0;
+      return 1;
+    }
+
     if (video_deliver_frame(vd, &fi) != 0)
       cell_slot_release(slot);
     hd->win_dlv_us += (uint64_t)(arch_get_ts() - dlv_t0);
-    return;
+    return 0;
   }
 
   /* Avoid switching GLW video engine mid-stream if CELL pool is already active */
   if (hd->cell_pool != NULL) {
-    TRACE(TRACE_INFO, "PS3_HEVC", "CELL slot pool busy (timeout); dropping frame %dx%d to keep RSX sync", w, h);
+    if ((hd->stat_cell_timeouts & 15u) == 1u)
+      TRACE(TRACE_INFO, "PS3_HEVC", "CELL slot pool busy (timeout #%u); dropping frame %dx%d to keep RSX sync",
+            hd->stat_cell_timeouts, w, h);
     hd->win_dlv_us += (uint64_t)(arch_get_ts() - dlv_t0);
-    return;
+    return 0;
   }
 
   /* Fallback: deliver AVFrame directly via Movian's standard 'LAVC' swscale/YUVP path */
@@ -1067,7 +1159,7 @@ static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
       vd->vd_convert_frame->height = h;
       vd->vd_convert_frame->format = AV_PIX_FMT_YUV420P;
       if (av_frame_get_buffer(vd->vd_convert_frame, 16) < 0)
-        return;
+        return 0;
     }
     if (vd->vd_sws != NULL) {
       sws_scale(vd->vd_sws, (const uint8_t *const *)frame->data, frame->linesize,
@@ -1084,6 +1176,7 @@ static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
       video_deliver_frame(vd, &fi);
     }
   }
+  return 0;
 }
 
 /* ---------- mpv-style Proportional A/V-Sync Framedrop Controller ---------- */
@@ -1292,12 +1385,14 @@ static void ps3_hevc_close(media_codec_t *mc)
     hd->async_init = 0;
   }
 
-  free(hd->async_vbs);
-  free(hd->async_hbs);
-  free(hd->async_qpy);
-  free(hd->async_pcm);
-  free(hd->async_db);
-  free(hd->async_sao);
+  for (int b = 0; b < 2; b++) {
+    free(hd->async_vbs[b]);
+    free(hd->async_hbs[b]);
+    free(hd->async_qpy[b]);
+    free(hd->async_pcm[b]);
+    free(hd->async_db[b]);
+    free(hd->async_sao[b]);
+  }
   av_frame_free(&hd->pending_frame);
   av_frame_free(&hd->async_cur);
   for (int i = 0; i < HEVC_REC_MAX_REFS; i++)

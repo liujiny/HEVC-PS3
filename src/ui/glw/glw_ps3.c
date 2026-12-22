@@ -271,6 +271,11 @@ waitFlip(void)
  * - Time Complexity: O(1) command emission into ring buffer.
  * - Space Complexity: O(1) stack allocation.
  */
+/* Lightweight GLW UI mainloop diagnostics for hang/stall triage */
+volatile uint32_t glw_ps3_frame_hb = 0;
+volatile uint32_t glw_ps3_phase = 0;
+volatile int64_t  glw_ps3_last_frame_us = 0;
+
 static void
 flip(glw_ps3_t *gp, s32 buffer) 
 {
@@ -278,10 +283,11 @@ flip(glw_ps3_t *gp, s32 buffer)
 
 
 
-  /* Dispatch hardware flip for the backbuffer we just finished rendering and flush immediately */
+  /* Dispatch hardware flip for the backbuffer we just finished rendering and flush immediately.
+   * Host PPU-side waitFlip() guarantees scanout completion before reusing the backbuffer;
+   * omitting GPU-side gcmSetWaitFlip() avoids FIFO stalls/deadlocks on retired semaphores. */
   gcmSetFlip(ctx, buffer);
   rsxFlushBuffer(ctx);
-  gcmSetWaitFlip(ctx);
 }
 
 
@@ -1361,28 +1367,38 @@ glw_ps3_mainloop(glw_ps3_t *gp)
     if(gp->gp_stop)
       gp->gp_stop++;
 
+    glw_ps3_phase = 6;
     handle_pads(gp);
     handle_kb(gp);
 
     /* 1. Synchronize with display VSYNC */
+    glw_ps3_phase = 1;
     waitFlip();
 
     /* 2. Ensure sufficient command buffer space before rendering the frame.
      * If remaining headroom is less than 0x4000 words (64KB), invoke the
      * GameOS context callback to wrap cleanly at the frame boundary. */
     if((gp->gr.gr_be.be_ctx->current + 0x4000) > gp->gr.gr_be.be_ctx->end) {
+      glw_ps3_phase = 2;
       extern s32 rsxContextCallback(gcmContextData *context, u32 count);
       rsxContextCallback(gp->gr.gr_be.be_ctx, 0x4000);
     }
 
     /* 3. Render UI into verified off-screen backbuffer */
+    glw_ps3_phase = 3;
     drawFrame(gp, currentBuffer, 1);
 
-    /* 3. Dispatch hardware flip to scanout and flush RSX FIFO */
+    /* 4. Dispatch hardware flip to scanout and flush RSX FIFO */
+    glw_ps3_phase = 4;
     flip(gp, currentBuffer);
 
     currentBuffer = !currentBuffer;
+    glw_ps3_phase = 5;
     sysUtilCheckCallback();
+
+    glw_ps3_frame_hb++;
+    glw_ps3_last_frame_us = arch_get_ts();
+    glw_ps3_phase = 0;
   }
 
   /* Render final blank frame on shutdown */

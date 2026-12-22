@@ -27,10 +27,20 @@
 #include "hevc_spu_job.h"
 #include "spu_dma.h"
 
-/* Reuse Deblock/SAO local-store buffers (not active during PACK_RSX) */
+/* Reuse Deblock/SAO LS buffers (Pixel SPE) or Entropy LS buffers (Entropy SPE) */
+#ifdef HEVC_PACK_ENT
+extern void hevc_ent_get_pack_arenas(uint8_t **pix, uint8_t **src, uint8_t **dst);
+static uint8_t *pk_ls_pix;
+static uint8_t *pk_sao_src;
+static uint8_t *pk_sao_dst;
+#define hevc_spu_ls_pix  pk_ls_pix
+#define hevc_spu_sao_src pk_sao_src
+#define hevc_spu_sao_dst pk_sao_dst
+#else
 extern uint8_t hevc_spu_sao_src[];
 extern uint8_t hevc_spu_sao_dst[];
 extern uint8_t hevc_spu_ls_pix[];
+#endif
 
 #define pack_src_scratch (hevc_spu_ls_pix)
 #define pack_dst_scratch (hevc_spu_ls_pix + 8256)
@@ -96,32 +106,49 @@ static void pack_plane_10to8(uint64_t src_ea, int32_t src_stride,
   const uint32_t src_bytes = (uint32_t)w * 2u;
 
   /*
-   * Fast double-buffered async DMA pipeline when width <= 2048 and 16B-aligned:
-   * uses `hevc_spu_sao_src` (2 x 4224 B) + `hevc_spu_sao_dst` (2 x 2176 B) so
-   * GET(y+1), SIMD dither(y), and PUT(y-1) run concurrently with zero extra memcpy.
+   * 2-row batched double-buffered async DMA pipeline when width <= 2048 and
+   * 16B-aligned: reuses `hevc_spu_ls_pix` (2 x 8192 B src) + `hevc_spu_sao_src`
+   * (2 x 4096 B dst) so GET(next 2 rows), SIMD dither(curr 2 rows), and
+   * PUT(prev 2 rows) overlap with half the DMA setups and tag waits.
    */
   if (w <= 2048 && y_start < y_end &&
       ((src_ea | (uint32_t)src_stride | dst_ea | (uint32_t)dst_pitch | (uint32_t)w) & 15u) == 0u) {
-    uint8_t *const s_buf[2] = { hevc_spu_sao_src, hevc_spu_sao_src + 4224 };
-    uint8_t *const d_buf[2] = { hevc_spu_sao_dst, hevc_spu_sao_dst + 2176 };
+    uint8_t *const s_buf[2] = { hevc_spu_ls_pix, hevc_spu_ls_pix + 8192 };
+    uint8_t *const d_buf[2] = { hevc_spu_sao_src, hevc_spu_sao_src + 4096 };
     uint32_t put_active = 0;
 
-    spu_dma_get_async(s_buf[0], src_ea + (int64_t)y_start * src_stride, src_bytes, 1);
+    int first_n = (y_end - y_start >= 2) ? 2 : 1;
+    for (int k = 0; k < first_n; k++) {
+      spu_dma_get_async(s_buf[0] + (uint32_t)k * src_bytes,
+                        src_ea + (int64_t)(y_start + k) * src_stride, src_bytes, 1);
+    }
 
-    for (int y = y_start; y < y_end; y++) {
-      int idx = (y - y_start) & 1;
+    int iter = 0;
+    for (int y = y_start; y < y_end; y += 2, iter++) {
+      int idx = iter & 1;
       int nxt = idx ^ 1;
-      if (y + 1 < y_end) {
-        spu_dma_get_async(s_buf[nxt], src_ea + (int64_t)(y + 1) * src_stride,
-                          src_bytes, (uint32_t)(1 + nxt));
+      int cur_n = (y_end - y >= 2) ? 2 : 1;
+      int y_nxt = y + 2;
+      if (y_nxt < y_end) {
+        int nxt_n = (y_end - y_nxt >= 2) ? 2 : 1;
+        for (int k = 0; k < nxt_n; k++) {
+          spu_dma_get_async(s_buf[nxt] + (uint32_t)k * src_bytes,
+                            src_ea + (int64_t)(y_nxt + k) * src_stride,
+                            src_bytes, (uint32_t)(1 + nxt));
+        }
       }
       spu_dma_wait((uint32_t)(1 + idx));
       if (put_active & (1u << (3 + idx)))
         spu_dma_wait((uint32_t)(3 + idx));
 
-      pack_row_10to8_simd((const uint16_t *)s_buf[idx], d_buf[idx], w, y, shift_extra);
-      spu_dma_put_async(d_buf[idx], dst_ea + (int64_t)y * dst_pitch,
-                        (uint32_t)w, (uint32_t)(3 + idx));
+      for (int k = 0; k < cur_n; k++) {
+        pack_row_10to8_simd((const uint16_t *)(s_buf[idx] + (uint32_t)k * src_bytes),
+                            d_buf[idx] + (uint32_t)k * (uint32_t)w,
+                            w, y + k, shift_extra);
+        spu_dma_put_async(d_buf[idx] + (uint32_t)k * (uint32_t)w,
+                          dst_ea + (int64_t)(y + k) * dst_pitch,
+                          (uint32_t)w, (uint32_t)(3 + idx));
+      }
       put_active |= (1u << (3 + idx));
     }
     spu_dma_wait_mask(put_active);
@@ -186,6 +213,9 @@ static void pack_plane_8bit(uint64_t src_ea, int32_t src_stride,
 
 void hevc_spu_pack_rsx(const hevc_spu_job_t *j)
 {
+#ifdef HEVC_PACK_ENT
+  hevc_ent_get_pack_arenas(&pk_ls_pix, &pk_sao_src, &pk_sao_dst);
+#endif
   const int w         = (int)j->width;
   const int y0        = (int)j->row_start;
   const int y1        = (int)j->row_end;

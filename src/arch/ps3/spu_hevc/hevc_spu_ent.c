@@ -3115,3 +3115,12 @@ int hevc_spu_ent_run(const hevc_ent_job_t *j)
   }
   return r;
 }
+
+#ifndef HEVC_ENT_HOST_TEST
+void hevc_ent_get_pack_arenas(uint8_t **pix, uint8_t **src, uint8_t **dst)
+{
+  *pix = ls_bs;      /* 16,512 B >= 16,384 B (2 x 8192 B) */
+  *src = ls_rec[0];  /*  8,192 B >=  8,192 B (2 x 4096 B) */
+  *dst = ls_rec[1];  /*  8,192 B >=  4,352 B (2 x 2176 B) */
+}
+#endif

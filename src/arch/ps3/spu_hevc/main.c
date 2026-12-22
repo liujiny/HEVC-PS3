@@ -33,11 +33,8 @@
 #include "hevc_spu_job.h"
 #include "spu_dma.h"
 
-void hevc_spu_deblock_v(const hevc_spu_job_t *j);
-void hevc_spu_deblock_h(const hevc_spu_job_t *j);
 void hevc_spu_deblock_vh(const hevc_spu_job_t *j);
 void hevc_spu_sao_rows(const hevc_spu_job_t *j);
-void hevc_spu_pack_rsx(const hevc_spu_job_t *j);
 void hevc_spu_recon_rows(const hevc_spu_job_t *j);
 
 static hevc_spu_job_t ls_job __attribute__((aligned(128)));
@@ -76,20 +73,11 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 
     uint32_t status = 0;
     switch (ls_job.cmd) {
-      case HEVC_SPU_CMD_DEBLOCK_V:
-        hevc_spu_deblock_v(&ls_job);
-        break;
-      case HEVC_SPU_CMD_DEBLOCK_H:
-        hevc_spu_deblock_h(&ls_job);
-        break;
       case HEVC_SPU_CMD_DEBLOCK_VH:
         hevc_spu_deblock_vh(&ls_job);
         break;
       case HEVC_SPU_CMD_SAO_ROWS:
         hevc_spu_sao_rows(&ls_job);
-        break;
-      case HEVC_SPU_CMD_PACK_RSX:
-        hevc_spu_pack_rsx(&ls_job);
         break;
       case HEVC_SPU_CMD_RECON_ROWS:
         hevc_spu_recon_rows(&ls_job);

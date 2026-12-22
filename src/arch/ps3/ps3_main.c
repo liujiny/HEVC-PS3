@@ -274,7 +274,7 @@ scan_root_fs(callout_t *co, void *aux)
   LIST_FOREACH(rfn, &rootfsnodes, link)
     rfn->mark = 1;
 
-  callout_arm(co, scan_root_fs, NULL, 1);
+  callout_arm(co, scan_root_fs, NULL, 5);
 
   if((dir = opendir("/")) == NULL)
     return;
@@ -697,7 +697,7 @@ main(int argc, char **argv)
 #endif
 
   TRACE(TRACE_DEBUG, "SYSTEM", "System version %s", gconf.os_info);
-  TRACE(TRACE_INFO, "BUILD", "Movian-HEVC PS3 build [" __DATE__ " " __TIME__ "] HEVC-SPU-AltiVec-CELL-r44");
+  TRACE(TRACE_INFO, "BUILD", "Movian-HEVC PS3 build [" __DATE__ " " __TIME__ "] HEVC-SPU-AltiVec-CELL-r56");
 
   sys_event_queue_attribute_t attr = {
     .attr_protocol = 2,

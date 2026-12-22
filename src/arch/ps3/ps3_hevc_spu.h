@@ -205,12 +205,19 @@ int ps3_hevc_spu_recon_frame(ps3_hevc_spu_pool_t *pool,
 
 void ps3_hevc_spu_get_recon_prof(const ps3_hevc_spu_pool_t *pool, uint32_t out_ticks[7]);
 void ps3_hevc_spu_get_ent_prof(const ps3_hevc_spu_pool_t *pool, uint32_t out_ticks[6]);
+void ps3_hevc_spu_get_filter_prof(const ps3_hevc_spu_pool_t *pool, uint64_t out_us[3]);
 
 void ps3_hevc_spu_pack_rsx(ps3_hevc_spu_pool_t *pool,
                            uint32_t width, uint32_t height,
                            uint32_t bit_depth, uint32_t chroma_format_idc,
                            uint8_t *const src_data[3], const int32_t src_linesize[3],
                            uint8_t *const dst_data[3], const int32_t dst_pitch[3]);
+
+void ps3_hevc_spu_pack_rsx_ent(ps3_hevc_spu_pool_t *pool,
+                               uint32_t width, uint32_t height,
+                               uint32_t bit_depth, uint32_t chroma_format_idc,
+                               uint8_t *const src_data[3], const int32_t src_linesize[3],
+                               uint8_t *const dst_data[3], const int32_t dst_pitch[3]);
 
 uint64_t ps3_hevc_spu_get_total_ticks(const ps3_hevc_spu_pool_t *pool);
 uint64_t ps3_hevc_spu_get_ent_ticks(const ps3_hevc_spu_pool_t *pool);

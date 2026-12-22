@@ -69,10 +69,14 @@ struct ps3_hevc_spu_pool {
   uint32_t           ent_seq;
   uint64_t           total_ticks;
   uint64_t           ent_ticks;
+  uint64_t           flt_db_us;
+  uint64_t           flt_hb_us;
+  uint64_t           flt_sao_us;
 
   /* Cache-line isolated job descriptors for each SPE */
   hevc_spu_job_t    *jobs;
   hevc_ent_job_t    *ent_jobs;
+  hevc_ent_job_t    *ent_pack_jobs;
 
   hevc_ent_entry_t      *ent_entries_buf;
   size_t                 ent_entries_cap;
@@ -133,9 +137,11 @@ ps3_hevc_spu_pool_t *ps3_hevc_spu_create(int max_spes)
 
   pool->jobs = memalign(128, (size_t)HEVC_SPU_MAX_SPES * sizeof(hevc_spu_job_t));
   pool->ent_jobs = memalign(128, 2u * sizeof(hevc_ent_job_t));
+  pool->ent_pack_jobs = memalign(128, 2u * sizeof(hevc_ent_job_t));
   pool->ent_sl_buf = memalign(128, sizeof(hevc_ent_sl_t));
-  if (pool->jobs == NULL || pool->ent_jobs == NULL || pool->ent_sl_buf == NULL) {
+  if (pool->jobs == NULL || pool->ent_jobs == NULL || pool->ent_pack_jobs == NULL || pool->ent_sl_buf == NULL) {
     free(pool->ent_sl_buf);
+    free(pool->ent_pack_jobs);
     free(pool->ent_jobs);
     free(pool->jobs);
     free(pool);
@@ -143,6 +149,7 @@ ps3_hevc_spu_pool_t *ps3_hevc_spu_create(int max_spes)
   }
   memset(pool->jobs, 0, (size_t)HEVC_SPU_MAX_SPES * sizeof(hevc_spu_job_t));
   memset(pool->ent_jobs, 0, 2u * sizeof(hevc_ent_job_t));
+  memset(pool->ent_pack_jobs, 0, 2u * sizeof(hevc_ent_job_t));
   memset(pool->ent_sl_buf, 0, sizeof(hevc_ent_sl_t));
 
   if (sysSpuImageImport(&pool->image, spu_hevc_elf, SPU_IMAGE_TYPE_USER) != 0) {
@@ -383,6 +390,7 @@ void ps3_hevc_spu_destroy(ps3_hevc_spu_pool_t *pool)
   free(pool->ent_sl_buf);
   free(pool->wpp_sync_buf);
   free(pool->wpp_top_buf);
+  free(pool->ent_pack_jobs);
   free(pool->ent_jobs);
   free(pool->jobs);
   free(pool);
@@ -557,11 +565,12 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
       __asm__ volatile("dcbf 0,%0" :: "r"((uint8_t *)pool->filter_ctr_buf + 256) : "memory");
       ctr_s_ready = 1;
       uint64_t ctr_v_ea = ptr_to_ea(pool->filter_ctr_buf);
-      uint64_t ctr_h_ea = ptr_to_ea((uint8_t *)pool->filter_ctr_buf + 128);
 
-      if (d->log2_ctb_size <= 6u && d->bs_width <= 480u && d->min_cb_width <= 240u &&
+      /* r53: FFmpeg sets bs_width = (width >> 2) + 1 (481 for 1920px). */
+      if (d->log2_ctb_size <= 6u && d->bs_width <= 481u && d->min_cb_width <= 240u &&
           d->log2_min_cb_size >= 3u) {
         /* Fused vertical+horizontal deblocking: one pass, one barrier */
+        int64_t db_t0 = arch_get_ts();
         uint32_t seq_vh = ++pool->seq;
         for (int i = 0; i < n_spes; i++) {
           hevc_spu_job_t *j = &pool->jobs[i];
@@ -573,28 +582,7 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
           j->pad[3]      = (uint32_t)(ctr_v_ea >> 32);
         }
         dispatch_and_wait(pool, n_spes);
-      } else {
-        uint32_t seq_v = ++pool->seq;
-        for (int i = 0; i < n_spes; i++) {
-          hevc_spu_job_t *j = &pool->jobs[i];
-          fill_common_job(j, d, seq_v, HEVC_SPU_CMD_DEBLOCK_V);
-          j->deblock_ea  = db_ea;
-          j->ctb_y_start = ((uint32_t)i * d->ctb_height) / (uint32_t)n_spes;
-          j->ctb_y_end   = ((uint32_t)(i + 1) * d->ctb_height) / (uint32_t)n_spes;
-          j->pad[2]      = (uint32_t)(ctr_v_ea & 0xFFFFFFFFULL);
-          j->pad[3]      = (uint32_t)(ctr_v_ea >> 32);
-        }
-        dispatch_and_wait(pool, n_spes);
-
-        uint32_t seq_h = ++pool->seq;
-        for (int i = 0; i < n_spes; i++) {
-          hevc_spu_job_t *j = &pool->jobs[i];
-          j->seq = seq_h;
-          j->cmd = HEVC_SPU_CMD_DEBLOCK_H;
-          j->pad[2] = (uint32_t)(ctr_h_ea & 0xFFFFFFFFULL);
-          j->pad[3] = (uint32_t)(ctr_h_ea >> 32);
-        }
-        dispatch_and_wait(pool, n_spes);
+        pool->flt_db_us += (uint64_t)(arch_get_ts() - db_t0);
       }
     }
   }
@@ -611,7 +599,10 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
     }
     if (sao_ea != 0ULL &&
         ensure_aligned_buf((void **)&pool->filter_ctr_buf, &pool->filter_ctr_cap, 3u * 128u) == 0) {
+      int64_t hb_t0 = arch_get_ts();
       snapshot_sao_hborders(pool, d);
+      int64_t hb_t1 = arch_get_ts();
+      pool->flt_hb_us += (uint64_t)(hb_t1 - hb_t0);
       uint8_t *ctr_s_ptr = (uint8_t *)pool->filter_ctr_buf + 256;
       if (!ctr_s_ready) {
         memset(ctr_s_ptr, 0, 128);
@@ -632,6 +623,35 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
           j->sao_hborder_ea[c] = ptr_to_ea(pool->hborder_buf[c]);
       }
       dispatch_and_wait(pool, n_spes);
+      pool->flt_sao_us += (uint64_t)(arch_get_ts() - hb_t1);
+    }
+  }
+}
+
+static void pack_rsx_ppu_fallback(uint32_t width, uint32_t height,
+                                  uint32_t bit_depth, uint32_t chroma_format_idc,
+                                  uint8_t *const src_data[3], const int32_t src_linesize[3],
+                                  uint8_t *const dst_data[3], const int32_t dst_pitch[3])
+{
+  const int planes = chroma_format_idc ? 3 : 1;
+  const int pshift = (bit_depth > 8u) ? 1 : 0;
+  const int rshift = pshift ? (int)(bit_depth - 8u) : 0;
+  for (int c = 0; c < planes; c++) {
+    if (!src_data[c] || !dst_data[c])
+      continue;
+    const uint32_t w = c ? (width >> 1) : width;
+    const uint32_t h = c ? ((height + 1u) >> 1) : height;
+    for (uint32_t y = 0; y < h; y++) {
+      uint8_t *dp = dst_data[c] + (ptrdiff_t)y * dst_pitch[c];
+      if (!pshift) {
+        memcpy(dp, src_data[c] + (ptrdiff_t)y * src_linesize[c], w);
+      } else {
+        const uint16_t *sp = (const uint16_t *)(const void *)(src_data[c] + (ptrdiff_t)y * src_linesize[c]);
+        for (uint32_t x = 0; x < w; x++) {
+          int v = (int)sp[x] >> rshift;
+          dp[x] = (uint8_t)(v > 255 ? 255 : v);
+        }
+      }
     }
   }
 }
@@ -642,20 +662,38 @@ void ps3_hevc_spu_pack_rsx(ps3_hevc_spu_pool_t *pool,
                            uint8_t *const src_data[3], const int32_t src_linesize[3],
                            uint8_t *const dst_data[3], const int32_t dst_pitch[3])
 {
-  if (pool == NULL || !pool->started || height == 0)
+  ps3_hevc_spu_pack_rsx_ent(pool, width, height, bit_depth, chroma_format_idc,
+                            src_data, src_linesize, dst_data, dst_pitch);
+}
+
+void ps3_hevc_spu_pack_rsx_ent(ps3_hevc_spu_pool_t *pool,
+                               uint32_t width, uint32_t height,
+                               uint32_t bit_depth, uint32_t chroma_format_idc,
+                               uint8_t *const src_data[3], const int32_t src_linesize[3],
+                               uint8_t *const dst_data[3], const int32_t dst_pitch[3])
+{
+  if (pool == NULL || height == 0)
     return;
+  if (!pool->ent_started || pool->num_ent <= 0 || pool->ent_pack_jobs == NULL) {
+    pack_rsx_ppu_fallback(width, height, bit_depth, chroma_format_idc,
+                          src_data, src_linesize, dst_data, dst_pitch);
+    return;
+  }
 
   uint32_t pairs = height >> 1;
-  int n_spes = pool->num_spes;
+  int n_ent = pool->num_ent;
   if (pairs == 0)
-    n_spes = 1;
-  else if ((uint32_t)n_spes > pairs)
-    n_spes = (int)pairs;
+    n_ent = 1;
+  else if ((uint32_t)n_ent > pairs)
+    n_ent = (int)pairs;
 
-  uint32_t seq = ++pool->seq;
-  for (int i = 0; i < n_spes; i++) {
-    hevc_spu_job_t *j = &pool->jobs[i];
-    memset(j, 0, sizeof(*j));
+  uint32_t seq = ++pool->ent_seq;
+  for (int i = 0; i < n_ent; i++) {
+    hevc_ent_pack_job_t *pj = (hevc_ent_pack_job_t *)(void *)&pool->ent_pack_jobs[i];
+    memset(&pool->ent_pack_jobs[i], 0, sizeof(hevc_ent_job_t));
+    pj->cmd = HEVC_ENT_CMD_PACK_RSX;
+    pj->seq = seq;
+    hevc_spu_job_t *j = &pj->pack;
     j->seq               = seq;
     j->cmd               = HEVC_SPU_CMD_PACK_RSX;
     j->width             = width;
@@ -663,10 +701,9 @@ void ps3_hevc_spu_pack_rsx(ps3_hevc_spu_pool_t *pool,
     j->bit_depth         = bit_depth;
     j->pixel_shift       = (bit_depth > 8) ? 1u : 0u;
     j->chroma_format_idc = chroma_format_idc;
-    j->row_start         = ((uint32_t)i * pairs / (uint32_t)n_spes) << 1;
-    j->row_end           = (i == n_spes - 1) ? height
-                           : (((uint32_t)(i + 1) * pairs / (uint32_t)n_spes) << 1);
-
+    j->row_start         = ((uint32_t)i * pairs / (uint32_t)n_ent) << 1;
+    j->row_end           = (i == n_ent - 1) ? height
+                           : (((uint32_t)(i + 1) * pairs / (uint32_t)n_ent) << 1);
     for (int c = 0; c < 3; c++) {
       j->data_ea[c]   = src_data[c] ? ptr_to_ea(src_data[c]) : 0ULL;
       j->linesize[c]  = src_linesize[c];
@@ -675,7 +712,21 @@ void ps3_hevc_spu_pack_rsx(ps3_hevc_spu_pool_t *pool,
     }
   }
 
-  dispatch_and_wait(pool, n_spes);
+  __asm__ volatile("sync" ::: "memory");
+
+  for (int i = 0; i < n_ent; i++) {
+    uint64_t ea = ptr_to_ea(&pool->ent_pack_jobs[i]);
+    sysSpuThreadWriteMb(pool->ent_threads[i], (u32)(ea >> 32));
+    sysSpuThreadWriteMb(pool->ent_threads[i], (u32)(ea & 0xFFFFFFFFu));
+  }
+
+  for (int i = 0; i < n_ent; i++) {
+    sys_event_t ev;
+    if (sysEventQueueReceive(pool->ent_q, &ev, 5000000ULL) != 0)
+      break;
+  }
+
+  __asm__ volatile("sync" ::: "memory");
 }
 
 int ps3_hevc_spu_recon_frame(ps3_hevc_spu_pool_t *pool,
@@ -760,6 +811,17 @@ void ps3_hevc_spu_get_ent_prof(const ps3_hevc_spu_pool_t *pool, uint32_t out_tic
     for (int i = 0; i < 6; i++)
       out_ticks[i] = p[i];
   }
+}
+
+void ps3_hevc_spu_get_filter_prof(const ps3_hevc_spu_pool_t *pool, uint64_t out_us[3])
+{
+  if (pool == NULL) {
+    out_us[0] = out_us[1] = out_us[2] = 0ULL;
+    return;
+  }
+  out_us[0] = pool->flt_db_us;
+  out_us[1] = pool->flt_hb_us;
+  out_us[2] = pool->flt_sao_us;
 }
 
 int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,

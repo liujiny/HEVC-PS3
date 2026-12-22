@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <spu_intrinsics.h>
 #include <spu_mfcio.h>
@@ -26,8 +27,12 @@
 #include "spu_dma.h"
 
 int hevc_spu_ent_run(const hevc_ent_job_t *j);
+void hevc_spu_pack_rsx(const hevc_spu_job_t *j);
 
 static hevc_ent_job_t ls_ent_job __attribute__((aligned(128)));
+typedef char hevc_chk_pack_job_fits[(sizeof(hevc_ent_pack_job_t) <= sizeof(hevc_ent_job_t)) ? 1 : -1];
+typedef char hevc_chk_pack_cmd_off[(offsetof(hevc_ent_pack_job_t, cmd) == offsetof(hevc_ent_job_t, cmd)) ? 1 : -1];
+typedef char hevc_chk_pack_seq_off[(offsetof(hevc_ent_pack_job_t, seq) == offsetof(hevc_ent_job_t, seq)) ? 1 : -1];
 
 int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 {
@@ -53,6 +58,9 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
     if (ls_ent_job.cmd == HEVC_ENT_CMD_FRAME) {
       int rr = hevc_spu_ent_run(&ls_ent_job);
       status = (rr < 0) ? (uint32_t)(-rr & 0xFFFF) : 0u;
+    } else if (ls_ent_job.cmd == HEVC_ENT_CMD_PACK_RSX) {
+      const hevc_ent_pack_job_t *pj = (const hevc_ent_pack_job_t *)(const void *)&ls_ent_job;
+      hevc_spu_pack_rsx(&pj->pack);
     } else {
       status = 1u;
     }

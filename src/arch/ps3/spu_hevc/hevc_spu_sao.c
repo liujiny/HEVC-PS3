@@ -475,17 +475,12 @@ static void load_sao_tile(const hevc_spu_job_t *j, int c_idx, int rx, int ry,
     /* Band SAO uses only interior CTB pixels: 16B-aligned direct DMA avoids borders & memcpy */
     const uint32_t bytes = (uint32_t)w << pshift;
     if (((plane_ea | (uint32_t)stride | bytes | ((uint32_t)x_p << pshift)) & 15u) == 0u) {
-      uint32_t active_mask = 0;
       for (int y = 0; y < h; y++) {
-        uint32_t tag = (uint32_t)(1 + (y & 15));
-        if (y >= 16)
-          spu_dma_wait(tag);
         uint64_t row_ea = plane_ea + (int64_t)(y_p + y) * stride + ((uint64_t)x_p << pshift);
         uint8_t *drow   = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
-        spu_dma_get_async(drow, row_ea, bytes, tag);
-        active_mask |= (1u << tag);
+        spu_dma_get_async(drow, row_ea, bytes, 1u);
       }
-      spu_dma_wait_mask(active_mask);
+      spu_dma_wait(1u);
       return;
     }
   }
@@ -518,15 +513,10 @@ static void load_sao_tile(const hevc_spu_job_t *j, int c_idx, int rx, int ry,
      * Row slot has 144 bytes after the 16-byte left pad, so rounding the
      * 128/130-byte row up to 16 bytes stays inside the slot. */
     const uint32_t dma_len = ((uint32_t)fetch_len + 15u) & ~15u;
-    uint32_t active_mask = 0;
     for (int y = 0; y < h; y++) {
-      uint32_t tag = (uint32_t)(1 + (y & 15));
-      if (y >= 16)
-        spu_dma_wait(tag);
       uint64_t row_ea = plane_ea + (int64_t)(y_p + y) * stride + ((uint64_t)fetch_x << pshift);
       uint8_t *drow   = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
-      spu_dma_get_async(drow, row_ea, dma_len, tag);
-      active_mask |= (1u << tag);
+      spu_dma_get_async(drow, row_ea, dma_len, 1u);
       if (rx_has_left) {
         if (pshift)
           ((uint16_t *)drow)[-1] = (uint16_t)ls_left_col[y];
@@ -534,7 +524,7 @@ static void load_sao_tile(const hevc_spu_job_t *j, int c_idx, int rx, int ry,
           drow[-1] = (uint8_t)ls_left_col[y];
       }
     }
-    spu_dma_wait_mask(active_mask);
+    spu_dma_wait(1u);
     return;
   }
 
@@ -601,21 +591,14 @@ static void store_sao_tile(const hevc_spu_job_t *j, int c_idx, int x_p, int y_p,
     }
   }
 
-  /* Aligned rows DMA asynchronously on tags 17..31 so next CTB load_sao_tile overlaps */
+  /* Aligned rows DMA asynchronously on single FIFO tag 2 so next CTB load_sao_tile overlaps */
   if (((plane_ea | (uint32_t)stride | (uint32_t)store_bytes | ((uint32_t)x_p << pshift)) & 15u) == 0u) {
-    uint32_t active_mask = 0;
-    uint32_t slot = 0;
     for (int y = 0; y < h; y++) {
-      uint32_t tag = 17u + slot;
-      if (++slot == 15u) slot = 0u;
-      if (y >= 15)
-        spu_dma_wait(tag);
       uint64_t row_ea     = plane_ea + (int64_t)(y_p + y) * stride + ((uint64_t)x_p << pshift);
       const uint8_t *drow = hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16;
-      spu_dma_put_async(drow, row_ea, (uint32_t)store_bytes, tag);
-      active_mask |= (1u << tag);
+      spu_dma_put_async(drow, row_ea, (uint32_t)store_bytes, 2u);
     }
-    *out_store_mask = active_mask;
+    *out_store_mask = (1u << 2);
     return;
   }
 

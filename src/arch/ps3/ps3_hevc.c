@@ -42,6 +42,7 @@
 #include "arch/threads.h"
 #include "media/media.h"
 #include "video/video_decoder.h"
+#include "misc/cancellable.h"
 #include "misc/minmax.h"
 
 #include "ps3_hevc_spu.h"
@@ -49,7 +50,11 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r44 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r56 (" __DATE__ " " __TIME__ ")"
+
+extern volatile uint32_t glw_ps3_frame_hb;
+extern volatile uint32_t glw_ps3_phase;
+extern volatile int64_t  glw_ps3_last_frame_us;
 
 /* Registration hooks inside ext/ffmpeg/libavcodec/hevc/hevcdec.c */
 extern void ff_ps3_hevc_attach(AVCodecContext *avctx,
@@ -116,6 +121,7 @@ struct hevc_cell_pool {
 };
 
 typedef struct ps3_hevc_dec {
+  media_pipe_t        *mp;
   ps3_hevc_spu_pool_t *spu;
   hevc_cell_pool_t    *cell_pool;
   int                  cell_pool_failed;
@@ -140,6 +146,7 @@ typedef struct ps3_hevc_dec {
   uint64_t             win_dlv_us;
   uint64_t             win_spu_prof[7];
   uint64_t             win_ent_prof[6];
+  uint64_t             last_flt_prof[3];
   uint32_t             total_frames;
   uint32_t             win_frames;
   uint32_t             stat_warmup_frames;
@@ -272,17 +279,21 @@ static hevc_cell_pool_t *cell_pool_create(int w, int h)
   } mi_sys = { 0, 0 };
   Lv2Syscall1(352, (uint64_t)&mi_sys);
 
-  while (nslots >= 4) {
+  while (nslots >= 3) {
     tot_sz = HEVC_MB_ROUND_UP(slot_sz * (size_t)nslots);
-    /* Preserve >= 8MB GameOS system RAM headroom so LOW_MEM_LOW_WATER (5MB) is not breached */
+    /* Preserve >= 8MB headroom before dropping 6->4, and >= 5MB (LOW_MEM_LOW_WATER) before 4->3 */
     if (nslots > 4 && mi_sys.avail < (uint32_t)(tot_sz + (8u << 20))) {
       nslots -= 2;
+      continue;
+    }
+    if (nslots == 4 && mi_sys.avail < (uint32_t)(tot_sz + (5u << 20))) {
+      nslots = 3;
       continue;
     }
     if (sysMemoryAllocate(tot_sz, SYS_MEMORY_PAGE_SIZE_1M, &sys_addr) == 0)
       break;
     sys_addr = 0;
-    nslots -= 2;
+    nslots = (nslots > 4) ? (nslots - 2) : (nslots - 1);
   }
   if (sys_addr == 0) {
     uint32_t sfree = 0, hused = 0;
@@ -351,16 +362,20 @@ static hevc_cell_pool_t *cell_pool_create(int w, int h)
   return p;
 }
 
-static hevc_cell_slot_t *cell_pool_acquire(ps3_hevc_dec_t *hd, hevc_cell_pool_t *p)
+static hevc_cell_slot_t *cell_pool_acquire(ps3_hevc_dec_t *hd, hevc_cell_pool_t *p,
+                                          int *out_refs, uint32_t *out_busy_mask)
 {
   if (p == NULL)
     return NULL;
 
-  /* Fast-drop (1x10ms) only when genuinely behind audio (>100ms); otherwise
-   * allow up to 12x25ms (300ms) so vd_hold backpressure after keyframe jumps
-   * doesn't discard valid decoded frames. */
-  const int max_attempts = (hd != NULL && hd->last_drift_ms > 100) ? 1 : 12;
-  const int wait_ms      = (hd != NULL && hd->last_drift_ms > 100) ? 10 : 25;
+  if (hd != NULL && hd->mp != NULL && cancellable_is_cancelled(hd->mp->mp_cancellable))
+    return NULL;
+
+  /* Fast-drop (1x10ms) only when genuinely far behind audio (>400ms); otherwise
+   * allow up to 12x25ms (300ms) so momentary spikes and vd_hold backpressure
+   * don't discard valid decoded frames. */
+  const int max_attempts = (hd != NULL && hd->last_drift_ms > 400) ? 1 : 12;
+  const int wait_ms      = (hd != NULL && hd->last_drift_ms > 400) ? 10 : 25;
   const int nslots = p->num_slots;
   hts_mutex_lock(&p->lock);
   for (int attempt = 0; attempt < max_attempts; attempt++) {
@@ -374,12 +389,25 @@ static hevc_cell_slot_t *cell_pool_acquire(ps3_hevc_dec_t *hd, hevc_cell_pool_t 
         return &p->slots[idx];
       }
     }
+    if (hd != NULL && hd->mp != NULL && cancellable_is_cancelled(hd->mp->mp_cancellable)) {
+      hts_mutex_unlock(&p->lock);
+      return NULL;
+    }
     if (hd != NULL)
       hd->stat_cell_waits++;
     hts_cond_wait_timeout(&p->free_cond, &p->lock, wait_ms);
   }
+  uint32_t bmask = 0;
+  for (int i = 0; i < nslots; i++) {
+    if (p->slots[i].busy)
+      bmask |= (1u << i);
+  }
+  if (out_refs != NULL)
+    *out_refs = p->refs;
+  if (out_busy_mask != NULL)
+    *out_busy_mask = bmask;
   hts_mutex_unlock(&p->lock);
-  if (hd != NULL)
+  if (hd != NULL && (hd->mp == NULL || !cancellable_is_cancelled(hd->mp->mp_cancellable)))
     hd->stat_cell_timeouts++;
   return NULL;
 }
@@ -392,14 +420,15 @@ static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *v
                                           const media_buf_meta_t *mbm,
                                           frame_info_t *out_fi,
                                           hevc_cell_slot_t **out_slot,
-                                          int64_t *out_dlv_t0);
+                                          int64_t *out_dlv_t0,
+                                          int use_ent_pack);
 
 static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
                                        AVCodecContext *ctx, AVFrame *frame,
                                        const media_codec_t *mc,
                                        const media_buf_meta_t *mbm)
 {
-  (void)ps3_hevc_deliver_frame_mbm_opt(hd, vd, ctx, frame, mc, mbm, NULL, NULL, NULL);
+  (void)ps3_hevc_deliver_frame_mbm_opt(hd, vd, ctx, frame, mc, mbm, NULL, NULL, NULL, 0);
 }
 
 static int copy_async_staging_buf(void **buf, size_t *cap, const void *src, size_t bytes)
@@ -505,7 +534,8 @@ static int ps3_hevc_pack_pending_defer(ps3_hevc_dec_t *hd,
                                        video_decoder_t **out_vd,
                                        frame_info_t *out_fi,
                                        hevc_cell_slot_t **out_slot,
-                                       int64_t *out_dlv_t0)
+                                       int64_t *out_dlv_t0,
+                                       int use_ent_pack)
 {
   *out_vd = NULL;
   *out_slot = NULL;
@@ -515,7 +545,8 @@ static int ps3_hevc_pack_pending_defer(ps3_hevc_dec_t *hd,
   int deferred = ps3_hevc_deliver_frame_mbm_opt(hd, vd, hd->pending_ctx,
                                                 hd->pending_frame, hd->pending_mc,
                                                 &hd->pending_mbm,
-                                                out_fi, out_slot, out_dlv_t0);
+                                                out_fi, out_slot, out_dlv_t0,
+                                                use_ent_pack);
   if (deferred)
     *out_vd = vd;
   av_frame_unref(hd->pending_frame);
@@ -579,25 +610,14 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
 
   ps3_hevc_wait_async(hd);
 
-  /* Pack pending RSX output on the 4 idle Pixel SPEs, but defer video_deliver_frame()
-   * until AFTER signaling async_worker so delivery overlaps frame N recon on SPEs. */
-  video_decoder_t  *def_vd   = NULL;
-  hevc_cell_slot_t *def_slot = NULL;
-  frame_info_t      def_fi;
-  int64_t           def_t0   = 0;
-  int deferred = ps3_hevc_pack_pending_defer(hd, &def_vd, &def_fi, &def_slot, &def_t0);
-
   if (desc == NULL) {
-    if (deferred) {
-      if (video_deliver_frame(def_vd, &def_fi) != 0)
-        cell_slot_release(def_slot);
-      hd->win_dlv_us += (uint64_t)(arch_get_ts() - def_t0);
-    }
+    ps3_hevc_flush_pending(hd, 0);
     return 0;
   }
 
+  /* Dispatch frame N to the 4 Pixel SPEs FIRST when possible, then pack pending
+   * frame N-1 on the 2 idle Entropy SPEs + call video_deliver_frame() in parallel! */
   if (desc->async_mode && hd->async_init && (!has_flt || staged_ok)) {
-    /* Retain PPU/DPB frames so PPU can start entropy for frame N+1 immediately */
     uint32_t nrefs = desc->hdr ? desc->hdr->num_refs : 0;
     if (nrefs > HEVC_REC_MAX_REFS)
       nrefs = HEVC_REC_MAX_REFS;
@@ -629,7 +649,11 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
     hts_cond_signal(&hd->async_req_cond);
     hts_mutex_unlock(&hd->async_lock);
 
-    if (deferred) {
+    video_decoder_t  *def_vd   = NULL;
+    hevc_cell_slot_t *def_slot = NULL;
+    frame_info_t      def_fi;
+    int64_t           def_t0   = 0;
+    if (ps3_hevc_pack_pending_defer(hd, &def_vd, &def_fi, &def_slot, &def_t0, 1)) {
       if (video_deliver_frame(def_vd, &def_fi) != 0)
         cell_slot_release(def_slot);
       hd->win_dlv_us += (uint64_t)(arch_get_ts() - def_t0);
@@ -638,11 +662,7 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
   }
 
 fallback_sync:;
-  if (deferred) {
-    if (video_deliver_frame(def_vd, &def_fi) != 0)
-      cell_slot_release(def_slot);
-    hd->win_dlv_us += (uint64_t)(arch_get_ts() - def_t0);
-  }
+  ps3_hevc_flush_pending(hd, 0);
   int64_t t0 = arch_get_ts();
   int r = ps3_hevc_spu_recon_frame(hd->spu, desc);
   hd->win_spu_rec_us += (uint64_t)(arch_get_ts() - t0);
@@ -851,6 +871,14 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
   uint32_t ent_x10 = (uint32_t)((hd->win_spu_ent_us / hd->win_frames) / 100ULL);
   uint32_t rec_x10 = (uint32_t)((hd->win_spu_rec_us / hd->win_frames) / 100ULL);
   uint32_t flt_x10 = (uint32_t)((hd->win_spu_flt_us / hd->win_frames) / 100ULL);
+  uint64_t cur_flt_prof[3] = { 0, 0, 0 };
+  ps3_hevc_spu_get_filter_prof(hd->spu, cur_flt_prof);
+  uint32_t db_x10  = (uint32_t)(((cur_flt_prof[0] - hd->last_flt_prof[0]) / hd->win_frames) / 100ULL);
+  uint32_t hb_x10  = (uint32_t)(((cur_flt_prof[1] - hd->last_flt_prof[1]) / hd->win_frames) / 100ULL);
+  uint32_t sao_x10 = (uint32_t)(((cur_flt_prof[2] - hd->last_flt_prof[2]) / hd->win_frames) / 100ULL);
+  hd->last_flt_prof[0] = cur_flt_prof[0];
+  hd->last_flt_prof[1] = cur_flt_prof[1];
+  hd->last_flt_prof[2] = cur_flt_prof[2];
   uint32_t pck_x10  = (uint32_t)((hd->win_spu_pack_us / hd->win_frames) / 100ULL);
   uint32_t sw_x10   = (uint32_t)((hd->win_spu_wait_us / hd->win_frames) / 100ULL);
   uint32_t dlv_x10  = (uint32_t)((hd->win_dlv_us / hd->win_frames) / 100ULL);
@@ -900,14 +928,17 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
   uint32_t sp_ctus  = (uint32_t)(hd->win_spu_prof[6] / hd->win_frames);
 
   TRACE(TRACE_INFO, "PS3_HEVC",
-        "[SPU_PROF] spe0: tot=%u.%u wait_top=%u.%u mc=%u.%u intra=%u.%u tu=%u.%u putl=%u.%u ctus=%u",
+        "[SPU_PROF] spe0: tot=%u.%u wait_top=%u.%u mc=%u.%u intra=%u.%u tu=%u.%u putl=%u.%u ctus=%u flt=(db=%u.%u,hb=%u.%u,sao=%u.%u)",
         sp_tot / 10u, sp_tot % 10u,
         sp_wtop / 10u, sp_wtop % 10u,
         sp_mc / 10u, sp_mc % 10u,
         sp_intra / 10u, sp_intra % 10u,
         sp_tu / 10u, sp_tu % 10u,
         sp_putl / 10u, sp_putl % 10u,
-        sp_ctus);
+        sp_ctus,
+        db_x10 / 10u, db_x10 % 10u,
+        hb_x10 / 10u, hb_x10 % 10u,
+        sao_x10 / 10u, sao_x10 % 10u);
 
   uint32_t ep_tot   = (uint32_t)((hd->win_ent_prof[0] / hd->win_frames) / tb_per_x10);
   uint32_t ep_resid = (uint32_t)((hd->win_ent_prof[1] / hd->win_frames) / tb_per_x10);
@@ -956,7 +987,8 @@ static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *v
                                           const media_buf_meta_t *mbm,
                                           frame_info_t *out_fi,
                                           hevc_cell_slot_t **out_slot,
-                                          int64_t *out_dlv_t0)
+                                          int64_t *out_dlv_t0,
+                                          int use_ent_pack)
 {
   if (mbm->mbm_skip)
     return 0;
@@ -1054,13 +1086,18 @@ static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *v
       hd->cell_pool_failed = 1;
   }
 
+  if (hd->mp != NULL && cancellable_is_cancelled(hd->mp->mp_cancellable))
+    return 0;
+
   const int64_t dlv_t0 = arch_get_ts();
   hevc_cell_slot_t *slot = NULL;
+  int pool_refs = 0;
+  uint32_t busy_mask = 0;
   if (hd->cell_pool != NULL && hd->spu != NULL &&
       (frame->format == AV_PIX_FMT_YUV420P ||
        frame->format == AV_PIX_FMT_YUV420P10BE ||
        frame->format == AV_PIX_FMT_YUV420P12BE)) {
-    slot = cell_pool_acquire(hd, hd->cell_pool);
+    slot = cell_pool_acquire(hd, hd->cell_pool, &pool_refs, &busy_mask);
   }
 
   if (slot != NULL) {
@@ -1072,10 +1109,17 @@ static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *v
     const int32_t src_linesize[3] = { frame->linesize[0], frame->linesize[1], frame->linesize[2] };
 
     const int64_t pck_t0 = arch_get_ts();
-    ps3_hevc_spu_pack_rsx(hd->spu, (uint32_t)w, (uint32_t)h,
-                          (uint32_t)bit_depth, (uint32_t)chroma_idc,
-                          src_data, src_linesize,
-                          slot->ptr, slot->pitch);
+    if (use_ent_pack) {
+      ps3_hevc_spu_pack_rsx_ent(hd->spu, (uint32_t)w, (uint32_t)h,
+                                (uint32_t)bit_depth, (uint32_t)chroma_idc,
+                                src_data, src_linesize,
+                                slot->ptr, slot->pitch);
+    } else {
+      ps3_hevc_spu_pack_rsx(hd->spu, (uint32_t)w, (uint32_t)h,
+                            (uint32_t)bit_depth, (uint32_t)chroma_idc,
+                            src_data, src_linesize,
+                            slot->ptr, slot->pitch);
+    }
     hd->win_spu_pack_us += (uint64_t)(arch_get_ts() - pck_t0);
 
     fi.fi_type        = 'CELL';
@@ -1118,9 +1162,23 @@ static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *v
 
   /* Avoid switching GLW video engine mid-stream if CELL pool is already active */
   if (hd->cell_pool != NULL) {
-    if ((hd->stat_cell_timeouts & 15u) == 1u)
-      TRACE(TRACE_INFO, "PS3_HEVC", "CELL slot pool busy (timeout #%u); dropping frame %dx%d to keep RSX sync",
-            hd->stat_cell_timeouts, w, h);
+    if ((hd->mp == NULL || !cancellable_is_cancelled(hd->mp->mp_cancellable)) &&
+        (hd->stat_cell_timeouts & 15u) == 1u) {
+      int64_t now_us = arch_get_ts();
+      int64_t glw_ts = glw_ps3_last_frame_us;
+      uint32_t glw_age_ms = (glw_ts > 0 && now_us > glw_ts) ? (uint32_t)((now_us - glw_ts) / 1000) : 0u;
+      uint32_t sfree = 0, hused = 0;
+      hevc_get_mem_mb(&sfree, &hused);
+      TRACE(TRACE_INFO, "PS3_HEVC",
+            "CELL slot pool busy (timeout #%u): %dx%d refs=%d mask=0x%x/%d eof=%d hold=%d vd_hold=%d glw_hb=%u ph=%u age=%ums sys=%uMB heap=%uMB",
+            hd->stat_cell_timeouts, w, h,
+            pool_refs, (unsigned)busy_mask, hd->cell_pool->num_slots,
+            hd->mp ? hd->mp->mp_eof : -1,
+            hd->mp ? hd->mp->mp_hold_gate : -1,
+            vd ? vd->vd_hold : -1,
+            (unsigned)glw_ps3_frame_hb, (unsigned)glw_ps3_phase, glw_age_ms,
+            sfree, hused);
+    }
     hd->win_dlv_us += (uint64_t)(arch_get_ts() - dlv_t0);
     return 0;
   }
@@ -1457,6 +1515,8 @@ static void ps3_hevc_decode(media_codec_t *mc, video_decoder_t *vd,
     /* EOF / Drain remaining DPB frames */
     avcodec_send_packet(ctx, NULL);
     for (;;) {
+      if (hd->mp != NULL && cancellable_is_cancelled(hd->mp->mp_cancellable))
+        break;
       avgtime_start(&vd->vd_decode_time);
       int r = avcodec_receive_frame(ctx, hd->frame);
       if (mq != NULL)
@@ -1470,7 +1530,7 @@ static void ps3_hevc_decode(media_codec_t *mc, video_decoder_t *vd,
       av_frame_unref(hd->frame);
     }
     ps3_hevc_wait_async(hd);
-    ps3_hevc_flush_pending(hd, 1);
+    ps3_hevc_flush_pending(hd, (hd->mp == NULL || !cancellable_is_cancelled(hd->mp->mp_cancellable)));
     avcodec_flush_buffers(ctx);
     return;
   }
@@ -1554,6 +1614,7 @@ static int ps3_hevc_codec_create(media_codec_t *mc, const media_codec_params_t *
   ps3_hevc_dec_t *hd = calloc(1, sizeof(*hd));
   if (hd == NULL)
     return 1;
+  hd->mp = mp;
 
   hd->frame = av_frame_alloc();
   if (hd->frame == NULL) {

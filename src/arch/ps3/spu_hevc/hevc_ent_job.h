@@ -22,8 +22,9 @@
 #include <stdint.h>
 #include "hevc_spu_job.h"
 
-#define HEVC_ENT_CMD_FRAME 1u
-#define HEVC_ENT_CMD_STOP  0xFFu
+#define HEVC_ENT_CMD_FRAME    1u
+#define HEVC_ENT_CMD_PACK_RSX 2u
+#define HEVC_ENT_CMD_STOP     0xFFu
 
 #define HEVC_ENT_EVENT_PORT 2u
 #define HEVC_ENT_WPP_ABORT  0xFFFFFFFFu
@@ -215,5 +216,12 @@ typedef struct hevc_ent_job {
   hevc_ent_rpl_t rpl[2];
   hevc_ent_rpl_t col_rpl[2];
 } __attribute__((aligned(128))) hevc_ent_job_t;
+
+typedef struct hevc_ent_pack_job {
+  uint32_t       cmd;
+  uint32_t       seq;
+  uint32_t       pad[30];
+  hevc_spu_job_t pack;
+} __attribute__((aligned(128))) hevc_ent_pack_job_t;
 
 #endif /* HEVC_ENT_JOB_H */

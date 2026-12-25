@@ -600,6 +600,55 @@ static int32_t __attribute__((noinline)) ent_cabac_refill2_low(ent_cabac_t *c, i
   return low;
 }
 
+static inline __attribute__((always_inline)) int32_t
+ent_cabac_refill2_fast(ent_cabac_t *c, int32_t low)
+{
+  if (__builtin_expect(c->bytestream >= c->refill_lim, 0))
+    return ent_cabac_refill2_low(c, low);
+  unsigned x = (unsigned)(low ^ (low - 1));
+  int i = 15 - __builtin_clz(x);
+  if (__builtin_expect(i > 7, 0)) i = 7;
+  int add = -CABAC_MASK + (c->bytestream[0] << 9) + (c->bytestream[1] << 1);
+  low += add << i;
+  c->bytestream += 2;
+  return low;
+}
+
+static inline __attribute__((always_inline)) int
+get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
+                   uint8_t * __restrict__ state)
+{
+  int s = *state;
+  int32_t range = *p_range;
+  int32_t low   = *p_low;
+  const uint8_t *const tbl = ent_cabac_tables;
+  int RangeLPS = tbl[H264_LPS_RANGE_OFFSET + 2 * (range & 0xC0) + s];
+
+  range -= RangeLPS;
+  int r_sh = range << (CABAC_BITS + 1);
+  int lps_mask = (r_sh - low) >> 31;
+  low     -= r_sh & lps_mask;
+  range    = lps_mask ? RangeLPS : range;
+  s       ^= lps_mask;
+  *state   = tbl[H264_MLPS_STATE_OFFSET + 128 + s];
+  int bit  = s & 1;
+
+#if defined(__SPU__)
+  int shift = __builtin_clz((unsigned)range) - 23;
+#elif defined(__GNUC__)
+  int shift = (range > 0) ? (__builtin_clz((unsigned)range) - 23) : 9;
+#else
+  int shift = tbl[H264_NORM_SHIFT_OFFSET + range];
+#endif
+  range  <<= shift;
+  low    <<= shift;
+  if (__builtin_expect(!(low & CABAC_MASK), 0))
+    low = ent_cabac_refill2_fast(&gs.cc, low);
+  *p_range = range;
+  *p_low   = low;
+  return bit;
+}
+
 static inline __attribute__((always_inline)) int
 get_cabac_reg(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
               uint8_t * __restrict__ state)
@@ -652,22 +701,65 @@ get_cabac_bypass_reg(int32_t * __restrict__ p_low, int32_t rc_range)
   return mask + 1;
 }
 
+/* floor((2^24 - 1) / R) for CABAC range R = 256 .. 511 (index R - 256): bypass bins decoded up to 8
+   at a time as one quotient (same idea as TEE HEVC's hevc_cabac_rcp; bypass decoding is binary long
+   division of the offset by the range, which bypass bins do not change). */
+static const uint16_t ent_byp_rcp[256] __attribute__((aligned(16))) = {
+  65535, 65280, 65027, 64776, 64527, 64280, 64035, 63791, 63550, 63310, 63072, 62836,
+  62601, 62368, 62137, 61908, 61680, 61455, 61230, 61008, 60787, 60567, 60349, 60133,
+  59918, 59705, 59493, 59283, 59074, 58867, 58661, 58457, 58254, 58052, 57852, 57653,
+  57456, 57260, 57065, 56871, 56679, 56488, 56299, 56111, 55924, 55738, 55553, 55370,
+  55188, 55007, 54827, 54648, 54471, 54295, 54120, 53946, 53773, 53601, 53430, 53261,
+  53092, 52924, 52758, 52593, 52428, 52265, 52103, 51941, 51781, 51622, 51463, 51306,
+  51150, 50994, 50840, 50686, 50533, 50382, 50231, 50081, 49932, 49784, 49636, 49490,
+  49344, 49200, 49056, 48913, 48770, 48629, 48489, 48349, 48210, 48072, 47934, 47798,
+  47662, 47527, 47393, 47259, 47127, 46995, 46863, 46733, 46603, 46474, 46345, 46218,
+  46091, 45964, 45839, 45714, 45590, 45466, 45343, 45221, 45100, 44979, 44858, 44739,
+  44620, 44501, 44384, 44267, 44150, 44034, 43919, 43804, 43690, 43577, 43464, 43351,
+  43240, 43129, 43018, 42908, 42799, 42690, 42581, 42473, 42366, 42259, 42153, 42048,
+  41943, 41838, 41734, 41630, 41527, 41425, 41323, 41221, 41120, 41020, 40920, 40820,
+  40721, 40622, 40524, 40427, 40329, 40233, 40136, 40041, 39945, 39850, 39756, 39662,
+  39568, 39475, 39383, 39290, 39199, 39107, 39016, 38926, 38836, 38746, 38657, 38568,
+  38479, 38391, 38304, 38216, 38130, 38043, 37957, 37871, 37786, 37701, 37617, 37532,
+  37449, 37365, 37282, 37200, 37117, 37035, 36954, 36873, 36792, 36711, 36631, 36551,
+  36472, 36393, 36314, 36235, 36157, 36080, 36002, 35925, 35848, 35772, 35696, 35620,
+  35544, 35469, 35394, 35320, 35246, 35172, 35098, 35025, 34952, 34879, 34807, 34735,
+  34663, 34592, 34521, 34450, 34379, 34309, 34239, 34169, 34100, 34030, 33961, 33893,
+  33825, 33756, 33689, 33621, 33554, 33487, 33420, 33354, 33288, 33222, 33156, 33091,
+  33026, 32961, 32896, 32832
+};
+
+/* next n (1 .. 8) bypass bins as one quotient q = floor((low >> (17 - n)) / range). The caller guarantees
+   that a bit of low lies in positions 0 .. 15 - n, so no refill happens inside these n bins. */
+static inline __attribute__((always_inline)) uint32_t
+ent_byp_peek_n(uint32_t low, uint32_t range, int n)
+{
+  uint32_t v = low >> (17 - n);
+  uint32_t q = ((v >> 1) * (uint32_t)ent_byp_rcp[(range - 256u) & 255u]) >> 23;
+  q += (uint32_t)(v - q * range >= range);
+  return q;
+}
+
+static inline __attribute__((always_inline)) int32_t
+ent_byp_skip_n(uint32_t low, uint32_t range, uint32_t q, int n)
+{
+  uint32_t v   = low >> (17 - n);
+  uint32_t rem = low & ((1u << (17 - n)) - 1u);
+  return (int32_t)(((v - q * range) << 17) | (rem << n));
+}
+
 static inline __attribute__((always_inline)) uint32_t
 get_cabac_bypass_bits_reg(int32_t * __restrict__ p_low, int32_t rc_range, int n)
 {
   uint32_t bits = 0;
   int32_t low = *p_low;
   const int32_t range = rc_range << (CABAC_BITS + 1);
-  if (__builtin_expect((uint32_t)n <= 8u && (n == 0 || (low & ((1 << (9 - n)) - 1)) != 0), 1)) {
-    for (int i = 0; i < n; i++) {
-      low += low;
-      low -= range;
-      int32_t mask = low >> 31;
-      low += range & mask;
-      bits = (bits << 1) | (uint32_t)(mask + 1);
-    }
-    *p_low = low;
-    return bits;
+  if (n == 0) return 0;
+  if (__builtin_expect(n > 0 && n <= 8 && ((uint32_t)low & ((1u << (16 - n)) - 1u)) != 0u, 1)) {
+    uint32_t ulow = (uint32_t)low, ur = (uint32_t)rc_range;
+    uint32_t q = ent_byp_peek_n(ulow, ur, n);
+    *p_low = ent_byp_skip_n(ulow, ur, q, n);
+    return q;
   }
   for (int i = 0; i < n; i++) {
     low += low;
@@ -1118,7 +1210,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
   if (gs.na_left &&
       !((!singleMCL && part_idx == 1 && (pm == PART_Nx2N || pm == PART_nLx2N || pm == PART_nRx2N)) ||
         is_diff_mer(xA1, yA1, x0, y0))) {
-    mA1 = mvf_at(xA1 >> 2, yA1 >> 2);
+    mA1 = mvf_at(xA1 >> gs.log2_min_pu, yA1 >> gs.log2_min_pu);
     avA1 = (mA1->pred_flag != HEVC_ENT_PF_INTRA);
     if (avA1) {
       cand[nb_cand] = *mA1;
@@ -1132,7 +1224,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
   if (gs.na_up &&
       !((!singleMCL && part_idx == 1 && (pm == PART_2NxN || pm == PART_2NxnU || pm == PART_2NxnD)) ||
         is_diff_mer(xB1, yB1, x0, y0))) {
-    mB1 = mvf_at(xB1 >> 2, yB1 >> 2);
+    mB1 = mvf_at(xB1 >> gs.log2_min_pu, yB1 >> gs.log2_min_pu);
     avB1 = (mB1->pred_flag != HEVC_ENT_PF_INTRA);
     if (avB1 && !(avA1 && compare_mv_ref_idx(mB1, mA1))) {
       cand[nb_cand] = *mB1;
@@ -1143,7 +1235,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
 
   if (gs.na_ur_sap && xB0 < gs.width && z_scan_block_avail(x0, y0, xB0, yB0) &&
       !is_diff_mer(xB0, yB0, x0, y0)) {
-    const hevc_ent_mvf_t *mB0 = mvf_at(xB0 >> 2, yB0 >> 2);
+    const hevc_ent_mvf_t *mB0 = mvf_at(xB0 >> gs.log2_min_pu, yB0 >> gs.log2_min_pu);
     if (mB0->pred_flag != HEVC_ENT_PF_INTRA && !(avB1 && compare_mv_ref_idx(mB0, mB1))) {
       cand[nb_cand] = *mB0;
       if (merge_idx == nb_cand) { goto done; }
@@ -1153,7 +1245,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
 
   if (gs.na_bl && yA0 < gs.height && z_scan_block_avail(x0, y0, xA0, yA0) &&
       !is_diff_mer(xA0, yA0, x0, y0)) {
-    const hevc_ent_mvf_t *mA0 = mvf_at(xA0 >> 2, yA0 >> 2);
+    const hevc_ent_mvf_t *mA0 = mvf_at(xA0 >> gs.log2_min_pu, yA0 >> gs.log2_min_pu);
     if (mA0->pred_flag != HEVC_ENT_PF_INTRA && !(avA1 && compare_mv_ref_idx(mA0, mA1))) {
       cand[nb_cand] = *mA0;
       if (merge_idx == nb_cand) { goto done; }
@@ -1162,7 +1254,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
   }
 
   if (gs.na_ul && !is_diff_mer(xB2, yB2, x0, y0)) {
-    const hevc_ent_mvf_t *mB2 = mvf_at(xB2 >> 2, yB2 >> 2);
+    const hevc_ent_mvf_t *mB2 = mvf_at(xB2 >> gs.log2_min_pu, yB2 >> gs.log2_min_pu);
     if (mB2->pred_flag != HEVC_ENT_PF_INTRA &&
         !(avA1 && compare_mv_ref_idx(mB2, mA1)) &&
         !(avB1 && compare_mv_ref_idx(mB2, mB1)) && nb_cand != 4) {
@@ -1275,13 +1367,13 @@ static void luma_mv_mvp_mode_lx(int x0, int y0, int nPbW, int nPbH,
   int xA0 = x0 - 1, yA0 = y0 + nPbH;
   const hevc_ent_mvf_t *mA0 = NULL;
   if (gs.na_bl && yA0 < gs.height && z_scan_block_avail(x0, y0, xA0, yA0)) {
-    const hevc_ent_mvf_t *t = mvf_at(xA0 >> 2, yA0 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xA0 >> gs.log2_min_pu, yA0 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mA0 = t;
   }
   int xA1 = x0 - 1, yA1 = y0 + nPbH - 1;
   const hevc_ent_mvf_t *mA1 = NULL;
   if (gs.na_left) {
-    const hevc_ent_mvf_t *t = mvf_at(xA1 >> 2, yA1 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xA1 >> gs.log2_min_pu, yA1 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mA1 = t;
   }
 
@@ -1308,19 +1400,19 @@ b_cand:;
   int xB0 = x0 + nPbW, yB0 = y0 - 1;
   const hevc_ent_mvf_t *mB0 = NULL;
   if (gs.na_ur_sap && xB0 < gs.width && z_scan_block_avail(x0, y0, xB0, yB0)) {
-    const hevc_ent_mvf_t *t = mvf_at(xB0 >> 2, yB0 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xB0 >> gs.log2_min_pu, yB0 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mB0 = t;
   }
   int xB1 = x0 + nPbW - 1, yB1 = y0 - 1;
   const hevc_ent_mvf_t *mB1 = NULL;
   if (gs.na_up) {
-    const hevc_ent_mvf_t *t = mvf_at(xB1 >> 2, yB1 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xB1 >> gs.log2_min_pu, yB1 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mB1 = t;
   }
   int xB2 = x0 - 1, yB2 = y0 - 1;
   const hevc_ent_mvf_t *mB2 = NULL;
   if (gs.na_ul) {
-    const hevc_ent_mvf_t *t = mvf_at(xB2 >> 2, yB2 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xB2 >> gs.log2_min_pu, yB2 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mB2 = t;
   }
 
@@ -1666,6 +1758,22 @@ ent_read_coeff_rem_reg(int32_t * __restrict__ p_low, int32_t rc_range, int base_
 {
   int pfx = 0, sfx = 0, rem = 0;
   int r = *rice;
+  uint32_t ulow = (uint32_t)*p_low, ur = (uint32_t)rc_range;
+  if (__builtin_expect(r <= 4 && (ulow & 0xFFu) != 0u, 1)) {
+    /* look at the next 8 bypass bins once: prefix ones, terminator and the r suffix bins */
+    uint32_t q8  = ent_byp_peek_n(ulow, ur, 8);
+    uint32_t inv = (~q8) & 0xFFu;
+    int ones = inv ? __builtin_clz(inv << 24) : 8;
+    int used_n = ones + 1 + r;
+    if (ones < 4 && used_n <= 8) {
+      uint32_t used = q8 >> (8 - used_n);
+      pfx = ones;
+      sfx = (int)(used & ((1u << r) - 1u));
+      *p_low = ent_byp_skip_n(ulow, ur, used, used_n);
+      rem = (pfx << r) + sfx;
+      goto rem_done;
+    }
+  }
   while (pfx < 31 && get_cabac_bypass_reg(p_low, rc_range)) pfx++;
   if (pfx < 3) {
     if (r > 0) sfx = (int)get_cabac_bypass_bits_reg(p_low, rc_range, r);
@@ -1675,6 +1783,7 @@ ent_read_coeff_rem_reg(int32_t * __restrict__ p_low, int32_t rc_range, int base_
     if (bits > 0) sfx = (int)get_cabac_bypass_bits_reg(p_low, rc_range, bits);
     rem = (((1 << (pfx - 3)) + 2) << r) + sfx;
   }
+rem_done:;
   int32_t lvl = base_lvl + rem;
   if (lvl > (3 << r))
     *rice = persistent_rice ? (r + 1) : ENT_MIN(r + 1, 4);
@@ -1789,8 +1898,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
   }
   num_coeff++;
   int num_last_sub = (num_coeff - 1) >> 4;
-  int max_cg = (1 << (log2_tr_sz - 2)) - 1;
-  uint64_t cg_mask = 0;
+  uint8_t cg_row[9] = { 0 };
   int greater1_ctx = 1;
   int n_sp = 0;
   int max_yc = 0;
@@ -1798,7 +1906,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
   const int use_fast_dq = (!gs.cu_tq_bypass && !scale_mat);
   const int32_t scale16 = scale << 4;
   const int fast_s32 = ((uint32_t)scale <= 16383u);
-  int32_t dq_lut[5] = { 0 };
+  int32_t dq_lut[5];
   if (use_fast_dq) {
     if (fast_s32) {
       dq_lut[0] = (int32_t)ent_clip_i16(((-2 * scale16) + add) >> shift);
@@ -1815,22 +1923,19 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
 
   for (int i = num_last_sub; i >= 0; i--) {
     int x_cg = sx_cg[i], y_cg = sy_cg[i];
-    int cg_bit = (x_cg << 3) | y_cg;
     int offset = i << 4;
-    int implicit_nz = 0, prev_sig = 0, sig_cg;
+    int implicit_nz = 0, sig_cg;
     uint8_t sig_idx[17];
     int nb_sig = 0;
 
+    int prev_sig = ((cg_row[x_cg + 1] >> y_cg) & 1) | (((cg_row[x_cg] >> (y_cg + 1)) & 1) << 1);
     if (i < num_last_sub && i > 0) {
-      int ctx_cg = 0;
-      if (x_cg < max_cg) ctx_cg += (int)((cg_mask >> (cg_bit + 8)) & 1ULL);
-      if (y_cg < max_cg) ctx_cg += (int)((cg_mask >> (cg_bit + 1)) & 1ULL);
-      sig_cg = RC_CABAC(SIGNIFICANT_COEFF_GROUP_FLAG_OFFSET + (ctx_cg ? 1 : 0) + (c_idx ? 2 : 0));
+      sig_cg = RC_CABAC(SIGNIFICANT_COEFF_GROUP_FLAG_OFFSET + (prev_sig ? 1 : 0) + (c_idx ? 2 : 0));
       implicit_nz = 1;
     } else {
       sig_cg = ((x_cg == x_cg_last && y_cg == y_cg_last) || (x_cg == 0 && y_cg == 0));
     }
-    if (sig_cg) cg_mask |= (1ULL << cg_bit);
+    if (sig_cg) cg_row[x_cg] |= (uint8_t)(1u << y_cg);
 
     int last_scan = num_coeff - offset - 1;
     int n_end;
@@ -1841,36 +1946,36 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
     } else {
       n_end = 15;
     }
-    if (x_cg < max_cg) prev_sig  = (int)((cg_mask >> (cg_bit + 8)) & 1ULL);
-    if (y_cg < max_cg) prev_sig += (int)(((cg_mask >> (cg_bit + 1)) & 1ULL) << 1);
 
     if (sig_cg && n_end >= 0) {
-      #define SIG16(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15) ( \
-        ((uint64_t)(a0)  <<  0) | ((uint64_t)(a1)  <<  4) | ((uint64_t)(a2)  <<  8) | ((uint64_t)(a3)  << 12) | \
-        ((uint64_t)(a4)  << 16) | ((uint64_t)(a5)  << 20) | ((uint64_t)(a6)  << 24) | ((uint64_t)(a7)  << 28) | \
-        ((uint64_t)(a8)  << 32) | ((uint64_t)(a9)  << 36) | ((uint64_t)(a10) << 40) | ((uint64_t)(a11) << 44) | \
-        ((uint64_t)(a12) << 48) | ((uint64_t)(a13) << 52) | ((uint64_t)(a14) << 56) | ((uint64_t)(a15) << 60))
-      static const uint64_t sig_ctx_p[3][4] = {
-        { /* SCAN_DIAG */
-          SIG16(0,2,1,6, 3,4,7,6, 4,5,7,8, 5,8,8,8),
-          SIG16(1,1,1,1, 1,1,0,0, 0,0,0,0, 0,0,0,0),
-          SIG16(2,1,2,0, 1,2,0,0, 1,2,0,0, 1,0,0,0),
-          SIG16(2,2,1,2, 1,0,2,1, 0,0,1,0, 0,0,0,0),
+      #define SIG16_2B(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15) ( \
+        ((uint32_t)(a0)  <<  0) | ((uint32_t)(a1)  <<  2) | ((uint32_t)(a2)  <<  4) | ((uint32_t)(a3)  <<  6) | \
+        ((uint32_t)(a4)  <<  8) | ((uint32_t)(a5)  << 10) | ((uint32_t)(a6)  << 12) | ((uint32_t)(a7)  << 14) | \
+        ((uint32_t)(a8)  << 16) | ((uint32_t)(a9)  << 18) | ((uint32_t)(a10) << 20) | ((uint32_t)(a11) << 22) | \
+        ((uint32_t)(a12) << 24) | ((uint32_t)(a13) << 26) | ((uint32_t)(a14) << 28) | ((uint32_t)(a15) << 30))
+      static const uint8_t sig_ctx_4x4[3][16] = {
+        { 0,2,1,6, 3,4,7,6, 4,5,7,8, 5,8,8,8 }, /* SCAN_DIAG */
+        { 0,1,4,5, 2,3,4,5, 6,6,8,8, 7,7,8,8 }, /* SCAN_HORIZ */
+        { 0,2,6,7, 1,3,6,7, 4,4,8,8, 5,5,8,8 }, /* SCAN_VERT */
+      };
+      static const uint32_t sig_ctx_p2[3][3] = {
+        { /* SCAN_DIAG (cmp_row 1, 2, 3) */
+          SIG16_2B(1,1,1,1, 1,1,0,0, 0,0,0,0, 0,0,0,0),
+          SIG16_2B(2,1,2,0, 1,2,0,0, 1,2,0,0, 1,0,0,0),
+          SIG16_2B(2,2,1,2, 1,0,2,1, 0,0,1,0, 0,0,0,0),
         },
         { /* SCAN_HORIZ */
-          SIG16(0,1,4,5, 2,3,4,5, 6,6,8,8, 7,7,8,8),
-          SIG16(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
-          SIG16(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
-          SIG16(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
+          SIG16_2B(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
+          SIG16_2B(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
+          SIG16_2B(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
         },
         { /* SCAN_VERT */
-          SIG16(0,2,6,7, 1,3,6,7, 4,4,8,8, 5,5,8,8),
-          SIG16(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
-          SIG16(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
-          SIG16(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
+          SIG16_2B(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
+          SIG16_2B(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
+          SIG16_2B(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
         },
       };
-      #undef SIG16
+      #undef SIG16_2B
       int cmp_row;
       int scf = c_idx ? 27 : 0;
       if (j->transform_skip_context_enabled && (tskip || gs.cu_tq_bypass)) {
@@ -1891,14 +1996,20 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       if (cmp_row >= 4) {
         uint8_t s_loc = scf_state[2];
         for (int n = n_end; n > 0; n--) {
-          if (get_cabac_reg(&rc_low, &rc_range, &s_loc))
+          if (get_cabac_reg_fast(&rc_low, &rc_range, &s_loc))
             sig_idx[nb_sig++] = (uint8_t)n;
         }
         scf_state[2] = s_loc;
+      } else if (cmp_row == 0) {
+        const uint8_t *sc4 = sig_ctx_4x4[scan_idx];
+        for (int n = n_end; n > 0; n--) {
+          if (get_cabac_reg_fast(&rc_low, &rc_range, &scf_state[sc4[n]]))
+            sig_idx[nb_sig++] = (uint8_t)n;
+        }
       } else {
-        uint64_t sc_cur = sig_ctx_p[scan_idx][cmp_row] << ((15 - n_end) * 4);
-        for (int n = n_end; n > 0; n--, sc_cur <<= 4) {
-          if (get_cabac_reg(&rc_low, &rc_range, &scf_state[(uint32_t)(sc_cur >> 60)]))
+        uint32_t sc_cur = sig_ctx_p2[scan_idx][cmp_row - 1] << ((15 - n_end) * 2);
+        for (int n = n_end; n > 0; n--, sc_cur <<= 2) {
+          if (get_cabac_reg_fast(&rc_low, &rc_range, &scf_state[sc_cur >> 30]))
             sig_idx[nb_sig++] = (uint8_t)n;
         }
       }
@@ -1929,7 +2040,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       int g1_lim = (nb_sig > 8) ? 8 : nb_sig;
       uint8_t *const g1_base = &gs.cabac_state[COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + (ctx_set << 2) + (c_idx ? 16 : 0)];
       for (int m = 0; m < g1_lim; m++) {
-        int g1 = get_cabac_reg(&rc_low, &rc_range, &g1_base[greater1_ctx]);
+        int g1 = get_cabac_reg_fast(&rc_low, &rc_range, &g1_base[greater1_ctx]);
         gt1_mask |= ((uint32_t)g1 << m);
         greater1_ctx = g1 ? 0 : (greater1_ctx + ((uint32_t)(greater1_ctx - 1) < 2u));
       }
@@ -2914,9 +3025,10 @@ static int hevc_spu_ent_run_inner(const hevc_ent_job_t *j)
       /* Save 16x16 colocated MVF samples if reference frame */
       if (j->is_ref_frame) {
         int ctb16 = 1 << (gs.log2_ctb - 4);
+        int col_step = 16 >> gs.log2_min_pu;
         for (int ly16 = 0; ly16 < ctb16; ly16++)
           for (int lx16 = 0; lx16 < ctb16; lx16++)
-            ls_row_col16[ly16][rx * ctb16 + lx16] = ls_ctb_mvf[ly16 * 4][lx16 * 4];
+            ls_row_col16[ly16][rx * ctb16 + lx16] = ls_ctb_mvf[ly16 * col_step][lx16 * col_step];
       }
 
       /* Advance Left & Top CTB-edge neighbor caches */

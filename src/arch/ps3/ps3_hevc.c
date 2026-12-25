@@ -50,11 +50,12 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r56 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r72 (" __DATE__ " " __TIME__ ")"
 
 extern volatile uint32_t glw_ps3_frame_hb;
 extern volatile uint32_t glw_ps3_phase;
 extern volatile int64_t  glw_ps3_last_frame_us;
+extern void glw_ps3_wait_rsx_quiet(void);
 
 /* Registration hooks inside ext/ffmpeg/libavcodec/hevc/hevcdec.c */
 extern void ff_ps3_hevc_attach(AVCodecContext *avctx,
@@ -219,9 +220,12 @@ static void cell_pool_unref_locked(hevc_cell_pool_t *p)
 
   hts_mutex_unlock(&p->lock);
   if (p->mem != NULL) {
+    /* r57: the RSX may still sample the last 'CELL' video texture from queued
+     * commands (e.g. during R1/L1 next-file teardown). Wait until the GPU has
+     * drained and the last flip finished before unmapping the memory; otherwise
+     * the RSX faults and locks up (GET frozen, flip timeout hang). */
+    glw_ps3_wait_rsx_quiet();
     __asm__ volatile("sync" ::: "memory");
-    /* Allow any in-flight RSX frame to finish sampling DMA1 memory if unref'd off GLW thread */
-    usleep(50000);
     gcmUnmapEaIoAddress(p->mem);
     sysMemoryFree(p->sys_addr);
   }

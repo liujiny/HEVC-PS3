@@ -1427,11 +1427,12 @@ static void ps3_recon_slice_begin(HEVCContext *s, const HEVCLayerContext *l,
                   sps->log2_ctb_size >= 4 && sps->log2_ctb_size <= 6);
         if (!s->ps3_stream_logged) {
             s->ps3_stream_logged = 1;
-            ps3_vprintf(s->avctx, "[STREAM] %dx%d bd=%d ctb=%d wpp=%d tiles=%dx%d entry=%u",
+            ps3_vprintf(s->avctx, "[STREAM] %dx%d bd=%d ctb=%d wpp=%d tiles=%dx%d entry=%u spu=%d l2cb=%d l2pu=%d",
                         sps->width, sps->height, sps->bit_depth, 1 << sps->log2_ctb_size,
                         pps->entropy_coding_sync_enabled_flag,
                         pps->num_tile_columns, pps->num_tile_rows,
-                        s->sh.num_entry_point_offsets);
+                        s->sh.num_entry_point_offsets, ok ? 1 : 0,
+                        sps->log2_min_cb_size, sps->log2_min_pu_size);
         }
         if (ok) {
             int bank = s->ps3_async_bank ^ 1;
@@ -2005,16 +2006,9 @@ static void ps3_run_spu_recon(HEVCContext *s, HEVCLayerContext *l,
             }
             if (!s->ps3_ent_ran) {
                 const H2645NAL *vn = NULL;
-                int ent_r = -1;
-                if (vidx == 0)
-                    ps3_vprintf(s->avctx, "[DBG_F0] enter spu_ent rec=%p", (void *)s->ps3_rec_buf);
-                if (ps3_is_single_vcl_au(s, &vn)) {
-                    ent_r = ps3_dispatch_spu_ent(s, l, pps, sps, vn);
-                    if (ent_r == 0)
-                        s->ps3_ent_ran = 1;
-                }
-                if (vidx == 0)
-                    ps3_vprintf(s->avctx, "[DBG_F0] exit spu_ent ran=%d ret=%d rec=%p", s->ps3_ent_ran, ent_r, (void *)s->ps3_rec_buf);
+                if (ps3_is_single_vcl_au(s, &vn) &&
+                    ps3_dispatch_spu_ent(s, l, pps, sps, vn) == 0)
+                    s->ps3_ent_ran = 1;
             }
         }
     }
@@ -2035,11 +2029,7 @@ static void ps3_run_spu_recon(HEVCContext *s, HEVCLayerContext *l,
         .rec_bytes         = s->ps3_rec_pos,
         .ctu_tab           = (const PS3HevcCtuEntry *)s->ps3_ctu_tab,
     };
-    if (do_verify && vidx == 0)
-        ps3_vprintf(s->avctx, "[DBG_F0] enter spu_recon");
     s->ps3_recon_cb(s->ps3_recon_opaque, &desc);
-    if (do_verify && vidx == 0)
-        ps3_vprintf(s->avctx, "[DBG_F0] exit spu_recon");
 
     if (do_verify && ppu_chk && spu_chk) {
         int bad[3] = { 0, 0, 0 }, dumped = 0;

@@ -275,6 +275,40 @@ waitFlip(void)
 volatile uint32_t glw_ps3_frame_hb = 0;
 volatile uint32_t glw_ps3_phase = 0;
 volatile int64_t  glw_ps3_last_frame_us = 0;
+void glw_ps3_wait_rsx_quiet(void);
+
+/**
+ * @brief Wait until the RSX GPU no longer uses any previously queued command.
+ *
+ * Before unmapping a CELL main-memory buffer shared with the RSX (gcmMapMainMemory),
+ * all drawing commands that may sample it must be complete. Otherwise the GPU can
+ * fault while fetching the texture and lock up (GET stuck, flip timeouts).
+ *
+ * Called from video teardown threads, so it only polls hardware registers and
+ * never touches the PPU-side RSX command buffer.
+ */
+void
+glw_ps3_wait_rsx_quiet(void)
+{
+  gcmControlRegister volatile *ctrl = gcmGetControlRegister();
+  if(ctrl == NULL)
+    return;
+
+  /* 1. Wait for the GPU to consume every command already emitted.
+   *    Bounded to ~100 ms: usleep() granularity on PS3 is several ms, so a
+   *    2000-iteration loop stalls video teardown for seconds (black screen). */
+  for(int i = 0; i < 100 && ctrl->get != ctrl->put; i++)
+    usleep(1000);
+
+  /* 2. Wait for the pending scanout flip to complete: all draws issued before
+   *    the flip (including the last video frame) have finished executing. */
+  for(int i = 0; i < 16 && gcmGetFlipStatus() != 0; i++)
+    usleep(1000);
+
+  /* 3. Let in-flight texture fetches settle before the memory is unmapped. */
+  usleep(2000);
+  __asm__ volatile("sync" ::: "memory");
+}
 
 static void
 flip(glw_ps3_t *gp, s32 buffer) 

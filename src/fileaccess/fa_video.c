@@ -286,6 +286,18 @@ video_player_loop(AVFormatContext *fctx, media_codec_t **cwvec,
 
       } else if(fctx->streams[si]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
 
+	/* Only forward subtitles that have a decoder or are plain text.
+	   Unsupported bitmap formats must be dropped here, not decoded as text. */
+	if(cwvec[si] == NULL &&
+	   fctx->streams[si]->codecpar->codec_id != AV_CODEC_ID_TEXT &&
+	   fctx->streams[si]->codecpar->codec_id != AV_CODEC_ID_MOV_TEXT &&
+	   fctx->streams[si]->codecpar->codec_id != AV_CODEC_ID_SUBRIP &&
+	   fctx->streams[si]->codecpar->codec_id != AV_CODEC_ID_SRT &&
+	   fctx->streams[si]->codecpar->codec_id != AV_CODEC_ID_WEBVTT &&
+	   fctx->streams[si]->codecpar->codec_id != AV_CODEC_ID_ASS &&
+	   fctx->streams[si]->codecpar->codec_id != AV_CODEC_ID_SSA)
+	  goto bad;
+
 	/* Modern FFmpeg consolidates subtitle display intervals directly into pkt.duration */
 	int duration = pkt.duration;
 

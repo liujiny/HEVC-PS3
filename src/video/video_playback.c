@@ -821,7 +821,10 @@ video_player_idle(void *aux)
 
 
   while(run) {
-    if(cancellable_is_cancelled(mp->mp_cancellable))
+    /* If a next item is pending (SKIP with a next file), let play_video()
+       run; mp_reset() clears the cancellation there. Only stop when there
+       is nothing left to play. */
+    if(cancellable_is_cancelled(mp->mp_cancellable) && play_url == NULL)
       break;
 
     if(play_url != NULL) {

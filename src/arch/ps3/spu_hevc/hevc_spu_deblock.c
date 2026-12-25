@@ -857,6 +857,339 @@ static void __attribute__((noinline, optimize("O2"))) filter_luma_v4_u16(uint8_t
   db_store_row6_u16(pm4 + 2 * ys16, spu_shuffle(e23, f23, pat_ll), !no_p, !no_q);
   db_store_row6_u16(pm4 + 3 * ys16, spu_shuffle(e23, f23, pat_hh), !no_p, !no_q);
 }
+
+/* ---------- 8-bit vec_short8 SIMD luma deblock (bit-exact with filter_luma_edge_4, bd_shift==0) ---------- */
+
+static inline vec_short8 db_load_row8_u8(const uint8_t *p)
+{
+  const uintptr_t a  = (uintptr_t)p;
+  const uintptr_t al = a & ~15u;
+  const unsigned off = (unsigned)(a & 15u);
+  const vec_uchar16 q0 = *(const vec_uchar16 *)(const void *)al;
+  const vec_uchar16 q1 = (off > 8u) ? *(const vec_uchar16 *)(const void *)(al + 16u) : q0;
+  const vec_uchar16 b8 = spu_or(spu_slqwbyte(q0, off),
+                                spu_rlmaskqwbyte(q1, (int)off - 16));
+  const vec_uchar16 z  = spu_splats((uint8_t)0);
+  static const vec_uchar16 u8_to_s16 = { 16,0, 16,1, 16,2, 16,3, 16,4, 16,5, 16,6, 16,7 };
+  return (vec_short8)spu_shuffle(b8, z, u8_to_s16);
+}
+
+/* Store 8 bytes of row to an 8-byte aligned pointer p (single 16-byte quadword, off is 0 or 8) */
+static inline void db_store_row8_u8_al8(uint8_t *p, vec_short8 row, int write_l, int write_r)
+{
+  const uintptr_t a   = (uintptr_t)p;
+  const unsigned off  = (unsigned)(a & 8u);
+  vec_uchar16 *qp     = (vec_uchar16 *)(void *)(a & ~15u);
+  static const vec_uchar16 s16_to_u8 = { 1,3,5,7, 9,11,13,15, 1,3,5,7, 9,11,13,15 };
+  const vec_uchar16 packed = spu_shuffle((vec_uchar16)row, (vec_uchar16)row, s16_to_u8);
+  const vec_uchar16 orig   = *qp;
+  const uint8_t mL = write_l ? 0xFFu : 0u;
+  const uint8_t mR = write_r ? 0xFFu : 0u;
+  const vec_uchar16 mask = off
+    ? (vec_uchar16){ 0,0,0,0, 0,0,0,0, mL,mL,mL,mL, mR,mR,mR,mR }
+    : (vec_uchar16){ mL,mL,mL,mL, mR,mR,mR,mR, 0,0,0,0, 0,0,0,0 };
+  *qp = spu_sel(orig, packed, mask);
+}
+
+/* Store inner 6 bytes (lanes 1..3 = p2..p0, lanes 4..6 = q0..q2) of row at arbitrary byte ptr pm4 */
+static inline void db_store_row6_u8(uint8_t *pm4, vec_short8 row, int write_p, int write_q)
+{
+  if (!write_p && !write_q)
+    return;
+  static const vec_uchar16 s16_to_u8 = { 1,3,5,7, 9,11,13,15, 16,16,16,16, 16,16,16,16 };
+  const vec_uchar16 packed = spu_shuffle((vec_uchar16)row, (vec_uchar16)row, s16_to_u8);
+  const uint8_t mp = write_p ? 0xFFu : 0u;
+  const uint8_t mq = write_q ? 0xFFu : 0u;
+  const uintptr_t a   = (uintptr_t)pm4;
+  const uintptr_t al  = a & ~15u;
+  const unsigned off  = (unsigned)(a & 15u);
+  vec_uchar16 *qp0 = (vec_uchar16 *)(void *)al;
+  const vec_uchar16 m_src = { 0, mp,mp,mp, mq,mq,mq, 0, 0,0,0,0, 0,0,0,0 };
+  const vec_uchar16 b_ins0 = spu_rlmaskqwbyte(packed, -(int)off);
+  const vec_uchar16 m_ins0 = spu_rlmaskqwbyte(m_src,  -(int)off);
+  *qp0 = spu_sel(*qp0, b_ins0, m_ins0);
+  if (off > 9u) {
+    vec_uchar16 *qp1 = qp0 + 1;
+    const unsigned shl = 16u - off;
+    const vec_uchar16 b_ins1 = spu_slqwbyte(packed, shl);
+    const vec_uchar16 m_ins1 = spu_slqwbyte(m_src,  shl);
+    *qp1 = spu_sel(*qp1, b_ins1, m_ins1);
+  }
+}
+
+static void __attribute__((noinline, optimize("O2"))) filter_luma_h8_u8(uint8_t *pix, int ystride_b,
+                                                      int beta_8, const int tc_8[2],
+                                                      const uint8_t no_p[2], const uint8_t no_q[2])
+{
+  const int tc0 = tc_8[0];
+  const int tc1 = tc_8[1];
+  if (tc0 <= 0 && tc1 <= 0)
+    return;
+
+  const int beta   = beta_8;
+  const int beta_3 = beta >> 3;
+  const int beta_2 = beta >> 2;
+  const int b_weak = (beta + (beta >> 1)) >> 3;
+
+  const vec_short8 vp2 = db_load_row8_u8(pix - 3 * ystride_b);
+  const vec_short8 vp1 = db_load_row8_u8(pix - 2 * ystride_b);
+  const vec_short8 vp0 = db_load_row8_u8(pix -     ystride_b);
+  const vec_short8 vq0 = db_load_row8_u8(pix);
+  const vec_short8 vq1 = db_load_row8_u8(pix +     ystride_b);
+  const vec_short8 vq2 = db_load_row8_u8(pix + 2 * ystride_b);
+
+  const vec_short8 vdp = db_abs_s16(spu_sub(spu_add(vp2, vp0), spu_sl(vp1, 1)));
+  const vec_short8 vdq = db_abs_s16(spu_sub(spu_add(vq2, vq0), spu_sl(vq1, 1)));
+
+  const int dp0 = spu_extract(vdp, 0), dp3 = spu_extract(vdp, 3);
+  const int dq0 = spu_extract(vdq, 0), dq3 = spu_extract(vdq, 3);
+  const int dp4 = spu_extract(vdp, 4), dp7 = spu_extract(vdp, 7);
+  const int dq4 = spu_extract(vdq, 4), dq7 = spu_extract(vdq, 7);
+  const int d0_L = dp0 + dq0, d3_L = dp3 + dq3;
+  const int d0_R = dp4 + dq4, d3_R = dp7 + dq7;
+  const int act_L = (tc0 > 0) && (d0_L + d3_L < beta);
+  const int act_R = (tc1 > 0) && (d0_R + d3_R < beta);
+  if (!act_L && !act_R)
+    return;
+
+  const vec_short8 vp3 = db_load_row8_u8(pix - 4 * ystride_b);
+  const vec_short8 vq3 = db_load_row8_u8(pix + 3 * ystride_b);
+  const vec_short8 v30 = spu_add(db_abs_s16(spu_sub(vp3, vp0)), db_abs_s16(spu_sub(vq3, vq0)));
+  const vec_short8 v00 = db_abs_s16(spu_sub(vp0, vq0));
+
+  const int tc25_L = (tc0 * 5 + 1) >> 1;
+  const int tc25_R = (tc1 * 5 + 1) >> 1;
+  const int str_L = act_L && (d0_L << 1) < beta_2 && (d3_L << 1) < beta_2 &&
+                    spu_extract(v30, 0) < beta_3 && spu_extract(v30, 3) < beta_3 &&
+                    spu_extract(v00, 0) < tc25_L && spu_extract(v00, 3) < tc25_L;
+  const int str_R = act_R && (d0_R << 1) < beta_2 && (d3_R << 1) < beta_2 &&
+                    spu_extract(v30, 4) < beta_3 && spu_extract(v30, 7) < beta_3 &&
+                    spu_extract(v00, 4) < tc25_R && spu_extract(v00, 7) < tc25_R;
+
+  const vec_short8 v_zero = spu_splats((int16_t)0);
+  const vec_short8 v_max  = spu_splats((int16_t)255);
+  const vec_short8 v1     = spu_splats((int16_t)1);
+  const vec_short8 v2     = spu_splats((int16_t)2);
+  const vec_short8 v4     = spu_splats((int16_t)4);
+  const vec_short8 v8     = spu_splats((int16_t)8);
+  const vec_short8 vtc    = (vec_short8){ (int16_t)tc0, (int16_t)tc0, (int16_t)tc0, (int16_t)tc0,
+                                          (int16_t)tc1, (int16_t)tc1, (int16_t)tc1, (int16_t)tc1 };
+  const vec_short8 vntc   = spu_sub(v_zero, vtc);
+  const uint16_t m_aL = act_L ? 0xFFFFu : 0u;
+  const uint16_t m_aR = act_R ? 0xFFFFu : 0u;
+  const uint16_t m_sL = str_L ? 0xFFFFu : 0u;
+  const uint16_t m_sR = str_R ? 0xFFFFu : 0u;
+  const vec_ushort8 v_act = (vec_ushort8){ m_aL, m_aL, m_aL, m_aL, m_aR, m_aR, m_aR, m_aR };
+  const vec_ushort8 v_str = (vec_ushort8){ m_sL, m_sL, m_sL, m_sL, m_sR, m_sR, m_sR, m_sR };
+
+  vec_short8 out_p2 = vp2, out_p1 = vp1, out_p0 = vp0;
+  vec_short8 out_q0 = vq0, out_q1 = vq1, out_q2 = vq2;
+
+  if (str_L || str_R) {
+    const vec_short8 vtc2  = spu_sl(vtc, 1);
+    const vec_short8 vntc2 = spu_sub(v_zero, vtc2);
+
+    vec_short8 t0p = spu_add(spu_add(vp2, spu_sl(spu_add(spu_add(vp1, vp0), vq0), 1)), spu_add(vq1, v4));
+    vec_short8 sp0 = spu_add(vp0, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t0p, -3), vp0), vntc2, vtc2));
+    vec_short8 t1p = spu_add(spu_add(spu_add(vp2, vp1), spu_add(vp0, vq0)), v2);
+    vec_short8 sp1 = spu_add(vp1, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t1p, -2), vp1), vntc2, vtc2));
+    vec_short8 t2p = spu_add(spu_add(spu_sl(vp3, 1), spu_add(spu_sl(vp2, 1), vp2)),
+                             spu_add(spu_add(vp1, vp0), spu_add(vq0, v4)));
+    vec_short8 sp2 = spu_add(vp2, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t2p, -3), vp2), vntc, vtc));
+
+    vec_short8 t0q = spu_add(spu_add(vq2, spu_sl(spu_add(spu_add(vq1, vq0), vp0), 1)), spu_add(vp1, v4));
+    vec_short8 sq0 = spu_add(vq0, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t0q, -3), vq0), vntc2, vtc2));
+    vec_short8 t1q = spu_add(spu_add(spu_add(vp0, vq0), spu_add(vq1, vq2)), v2);
+    vec_short8 sq1 = spu_add(vq1, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t1q, -2), vq1), vntc2, vtc2));
+    vec_short8 t2q = spu_add(spu_add(spu_sl(vq3, 1), spu_add(spu_sl(vq2, 1), vq2)),
+                             spu_add(spu_add(vq1, vq0), spu_add(vp0, v4)));
+    vec_short8 sq2 = spu_add(vq2, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t2q, -3), vq2), vntc, vtc));
+
+    out_p2 = spu_sel(out_p2, sp2, v_str);
+    out_p1 = spu_sel(out_p1, sp1, v_str);
+    out_p0 = spu_sel(out_p0, sp0, v_str);
+    out_q0 = spu_sel(out_q0, sq0, v_str);
+    out_q1 = spu_sel(out_q1, sq1, v_str);
+    out_q2 = spu_sel(out_q2, sq2, v_str);
+  }
+
+  if ((act_L && !str_L) || (act_R && !str_R)) {
+    const vec_short8 v_b16  = spu_splats((int16_t)16384);
+    const vec_short8 v_b4   = spu_splats((int16_t)1024);
+    const vec_short8 v_b1   = spu_splats((int16_t)8192);
+    const vec_short8 v_dq0  = spu_sub(vq0, vp0);
+    const vec_short8 v_dq1  = spu_sub(vq1, vp1);
+    const vec_short8 v_num  = spu_add(spu_sub(spu_add(spu_sl(v_dq0, 3), v_dq0),
+                                              spu_add(spu_sl(v_dq1, 1), v_dq1)), v8);
+    const vec_short8 v_d0   = spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(v_num, v_b16), -4), v_b4);
+    const vec_short8 v_10tc = (vec_short8){ (int16_t)(10 * tc0), (int16_t)(10 * tc0), (int16_t)(10 * tc0), (int16_t)(10 * tc0),
+                                            (int16_t)(10 * tc1), (int16_t)(10 * tc1), (int16_t)(10 * tc1), (int16_t)(10 * tc1) };
+    const vec_ushort8 v_wact = spu_andc(spu_and(spu_cmpgt(v_10tc, db_abs_s16(v_d0)), v_act), v_str);
+    const vec_short8 v_delta = spu_and(db_clip_s16(v_d0, vntc, vtc), (vec_short8)v_wact);
+
+    const vec_short8 wp0 = db_clip_s16(spu_add(vp0, v_delta), v_zero, v_max);
+    const vec_short8 wq0 = db_clip_s16(spu_sub(vq0, v_delta), v_zero, v_max);
+    out_p0 = spu_sel(out_p0, wp0, v_wact);
+    out_q0 = spu_sel(out_q0, wq0, v_wact);
+
+    const vec_short8 v_tc2  = (vec_short8)spu_rlmask((vec_ushort8)vtc, -1);
+    const vec_short8 v_ntc2 = spu_sub(v_zero, v_tc2);
+    const uint16_t m_pL = (dp0 + dp3 < b_weak) ? 0xFFFFu : 0u;
+    const uint16_t m_pR = (dp4 + dp7 < b_weak) ? 0xFFFFu : 0u;
+    const uint16_t m_qL = (dq0 + dq3 < b_weak) ? 0xFFFFu : 0u;
+    const uint16_t m_qR = (dq4 + dq7 < b_weak) ? 0xFFFFu : 0u;
+    const vec_ushort8 v_mp  = (vec_ushort8){ m_pL, m_pL, m_pL, m_pL, m_pR, m_pR, m_pR, m_pR };
+    const vec_ushort8 v_mq  = (vec_ushort8){ m_qL, m_qL, m_qL, m_qL, m_qR, m_qR, m_qR, m_qR };
+    const vec_ushort8 v_wp1 = spu_and(v_wact, v_mp);
+    const vec_ushort8 v_wq1 = spu_and(v_wact, v_mq);
+
+    vec_short8 v_tp  = spu_add(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(spu_add(vp2, wp0), v1), -1), vp1), v_delta);
+    vec_short8 v_dp1 = db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(v_tp, v_b16), -1), v_b1), v_ntc2, v_tc2);
+    out_p1 = spu_sel(out_p1, db_clip_s16(spu_add(vp1, v_dp1), v_zero, v_max), v_wp1);
+
+    vec_short8 v_tq  = spu_sub(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(spu_add(vq2, wq0), v1), -1), vq1), v_delta);
+    vec_short8 v_dq  = db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(v_tq, v_b16), -1), v_b1), v_ntc2, v_tc2);
+    out_q1 = spu_sel(out_q1, db_clip_s16(spu_add(vq1, v_dq), v_zero, v_max), v_wq1);
+  }
+
+  if (!no_p[0] || !no_p[1]) {
+    db_store_row8_u8_al8(pix - 3 * ystride_b, out_p2, !no_p[0], !no_p[1]);
+    db_store_row8_u8_al8(pix - 2 * ystride_b, out_p1, !no_p[0], !no_p[1]);
+    db_store_row8_u8_al8(pix -     ystride_b, out_p0, !no_p[0], !no_p[1]);
+  }
+  if (!no_q[0] || !no_q[1]) {
+    db_store_row8_u8_al8(pix,                 out_q0, !no_q[0], !no_q[1]);
+    db_store_row8_u8_al8(pix +     ystride_b, out_q1, !no_q[0], !no_q[1]);
+    db_store_row8_u8_al8(pix + 2 * ystride_b, out_q2, !no_q[0], !no_q[1]);
+  }
+}
+
+static void __attribute__((noinline, optimize("O2"))) filter_luma_v4_u8(uint8_t *pix, int ystride_b,
+                                                      int beta_8, int tc_8,
+                                                      uint8_t no_p, uint8_t no_q)
+{
+  const int tc = tc_8;
+  if (tc <= 0 || (no_p && no_q))
+    return;
+
+  const int beta   = beta_8;
+  const int beta_3 = beta >> 3;
+  const int beta_2 = beta >> 2;
+  const int b_weak = (beta + (beta >> 1)) >> 3;
+  uint8_t *pm4     = pix - 4;
+
+  static const vec_uchar16 p16l   = {  0, 1, 16,17,  2, 3, 18,19,  4, 5, 20,21,  6, 7, 22,23 };
+  static const vec_uchar16 p16h   = {  8, 9, 24,25, 10,11, 26,27, 12,13, 28,29, 14,15, 30,31 };
+  static const vec_uchar16 p32l   = {  0, 1,  2, 3, 16,17, 18,19,  4, 5,  6, 7, 20,21, 22,23 };
+  static const vec_uchar16 p32h   = {  8, 9, 10,11, 24,25, 26,27, 12,13, 14,15, 28,29, 30,31 };
+  static const vec_uchar16 pat_lh = {  8, 9, 10,11, 12,13, 14,15, 16,17, 18,19, 20,21, 22,23 };
+  static const vec_uchar16 pat_hl = {  0, 1,  2, 3,  4, 5,  6, 7, 24,25, 26,27, 28,29, 30,31 };
+  static const vec_uchar16 pat_sw = {  8, 9, 10,11, 12,13, 14,15,  0, 1,  2, 3,  4, 5,  6, 7 };
+  static const vec_uchar16 pat_ll = {  0, 1,  2, 3,  4, 5,  6, 7, 16,17, 18,19, 20,21, 22,23 };
+  static const vec_uchar16 pat_hh = {  8, 9, 10,11, 12,13, 14,15, 24,25, 26,27, 28,29, 30,31 };
+  static const vec_uchar16 t4a    = {  0, 1,  8, 9, 16,17, 24,25,  2, 3, 10,11, 18,19, 26,27 };
+  static const vec_uchar16 t4b    = {  4, 5, 12,13, 20,21, 28,29,  6, 7, 14,15, 22,23, 30,31 };
+
+  vec_short8 r0 = db_load_row8_u8(pm4);
+  vec_short8 r1 = db_load_row8_u8(pm4 + ystride_b);
+  vec_short8 r2 = db_load_row8_u8(pm4 + 2 * ystride_b);
+  vec_short8 r3 = db_load_row8_u8(pm4 + 3 * ystride_b);
+  vec_short8 a0 = spu_shuffle(r0, r1, p16l), a1 = spu_shuffle(r0, r1, p16h);
+  vec_short8 a2 = spu_shuffle(r2, r3, p16l), a3 = spu_shuffle(r2, r3, p16h);
+  vec_short8 tb0 = spu_shuffle(a0, a2, p32l);
+  vec_short8 tb1 = spu_shuffle(a0, a2, p32h);
+  vec_short8 tb2 = spu_shuffle(a1, a3, p32l);
+  vec_short8 tb3 = spu_shuffle(a1, a3, p32h);
+
+  const vec_short8 vpq3 = spu_shuffle(tb0, tb3, pat_hl);
+  const vec_short8 vpq2 = spu_shuffle(tb0, tb3, pat_lh);
+  const vec_short8 vpq1 = spu_shuffle(tb1, tb2, pat_hl);
+  const vec_short8 vpq0 = spu_shuffle(tb1, tb2, pat_lh);
+
+  const vec_short8 vdpq = db_abs_s16(spu_add(spu_sub(vpq2, spu_sl(vpq1, 1)), vpq0));
+  const int dp0 = spu_extract(vdpq, 0), dp3 = spu_extract(vdpq, 3);
+  const int dq0 = spu_extract(vdpq, 4), dq3 = spu_extract(vdpq, 7);
+  const int d0 = dp0 + dq0, d3 = dp3 + dq3;
+  if (d0 + d3 >= beta)
+    return;
+
+  const vec_short8 v30_v = db_abs_s16(spu_sub(vpq3, vpq0));
+  const vec_short8 vopp0 = spu_shuffle(vpq0, vpq0, pat_sw);
+  const vec_short8 vopp1 = spu_shuffle(vpq1, vpq1, pat_sw);
+  const vec_short8 v00_v = db_abs_s16(spu_sub(vpq0, vopp0));
+  const int tc25 = (tc * 5 + 1) >> 1;
+  const int is_strong = ((d0 << 1) < beta_2) && ((d3 << 1) < beta_2) &&
+                        (spu_extract(v30_v, 0) + spu_extract(v30_v, 4) < beta_3) &&
+                        (spu_extract(v30_v, 3) + spu_extract(v30_v, 7) < beta_3) &&
+                        (spu_extract(v00_v, 0) < tc25) && (spu_extract(v00_v, 3) < tc25);
+
+  const vec_short8 v_zero = spu_splats((int16_t)0);
+  const vec_short8 v_max  = spu_splats((int16_t)255);
+  const vec_short8 vtc    = spu_splats((int16_t)tc);
+  const vec_short8 vntc   = spu_sub(v_zero, vtc);
+  vec_short8 out_pq2 = vpq2, out_pq1 = vpq1, out_pq0 = vpq0;
+
+  if (is_strong) {
+    const vec_short8 vtc2  = spu_sl(vtc, 1);
+    const vec_short8 vntc2 = spu_sub(v_zero, vtc2);
+    const vec_short8 v2    = spu_splats((int16_t)2);
+    const vec_short8 v4    = spu_splats((int16_t)4);
+
+    vec_short8 s0sum = spu_add(spu_add(vpq2, spu_sl(spu_add(spu_add(vpq1, vpq0), vopp0), 1)),
+                               spu_add(vopp1, v4));
+    out_pq0 = spu_add(vpq0, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)s0sum, -3), vpq0), vntc2, vtc2));
+
+    vec_short8 s1sum = spu_add(spu_add(spu_add(vpq2, vpq1), spu_add(vpq0, vopp0)), v2);
+    out_pq1 = spu_add(vpq1, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)s1sum, -2), vpq1), vntc2, vtc2));
+
+    vec_short8 s2sum = spu_add(spu_add(spu_sl(vpq3, 1), spu_add(spu_sl(vpq2, 1), vpq2)),
+                               spu_add(spu_add(vpq1, vpq0), spu_add(vopp0, v4)));
+    out_pq2 = spu_add(vpq2, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)s2sum, -3), vpq2), vntc, vtc));
+  } else {
+    const vec_short8 v1     = spu_splats((int16_t)1);
+    const vec_short8 v8     = spu_splats((int16_t)8);
+    const vec_short8 v_b16  = spu_splats((int16_t)16384);
+    const vec_short8 v_b4   = spu_splats((int16_t)1024);
+    const vec_short8 v_b1   = spu_splats((int16_t)8192);
+    const vec_short8 v_dq0  = spu_sub(vopp0, vpq0);
+    const vec_short8 v_dq1  = spu_sub(vopp1, vpq1);
+    const vec_short8 v_num  = spu_add(spu_sub(spu_add(spu_sl(v_dq0, 3), v_dq0),
+                                              spu_add(spu_sl(v_dq1, 1), v_dq1)), v8);
+    const vec_short8 v_d0   = spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(v_num, v_b16), -4), v_b4);
+    const vec_short8 v_10tc = spu_splats((int16_t)(10 * tc));
+    const vec_ushort8 v_act_p = spu_cmpgt(v_10tc, db_abs_s16(v_d0));
+    const vec_ushort8 v_act   = spu_shuffle(v_act_p, v_act_p, pat_ll);
+    const vec_short8 v_dp     = spu_and(db_clip_s16(v_d0, vntc, vtc), (vec_short8)v_act_p);
+    static const vec_ushort8 hi_mask = { 0, 0, 0, 0, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu };
+    const vec_short8 v_delta  = spu_sel(v_dp, spu_sub(v_zero, spu_shuffle(v_dp, v_dp, pat_sw)), hi_mask);
+
+    const vec_short8 wpq0 = db_clip_s16(spu_add(vpq0, v_delta), v_zero, v_max);
+    out_pq0 = spu_sel(vpq0, wpq0, v_act);
+
+    const vec_short8 v_tc2  = spu_splats((int16_t)(tc >> 1));
+    const vec_short8 v_ntc2 = spu_sub(v_zero, v_tc2);
+    const uint16_t m_p = (dp0 + dp3 < b_weak) ? 0xFFFFu : 0u;
+    const uint16_t m_q = (dq0 + dq3 < b_weak) ? 0xFFFFu : 0u;
+    const vec_ushort8 v_mpq = (vec_ushort8){ m_p, m_p, m_p, m_p, m_q, m_q, m_q, m_q };
+    const vec_ushort8 v_w1  = spu_and(v_act, v_mpq);
+    vec_short8 v_t  = spu_add(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(spu_add(vpq2, wpq0), v1), -1),
+                                      vpq1), v_delta);
+    vec_short8 v_d1 = db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(v_t, v_b16), -1), v_b1),
+                                  v_ntc2, v_tc2);
+    out_pq1 = spu_sel(vpq1, db_clip_s16(spu_add(vpq1, v_d1), v_zero, v_max), v_w1);
+  }
+
+  vec_short8 ob0 = spu_shuffle(vpq3,    out_pq2, pat_ll);
+  vec_short8 ob1 = spu_shuffle(out_pq1, out_pq0, pat_ll);
+  vec_short8 ob2 = spu_shuffle(out_pq0, out_pq1, pat_hh);
+  vec_short8 ob3 = spu_shuffle(out_pq2, vpq3,    pat_hh);
+  vec_short8 e01 = spu_shuffle(ob0, ob1, t4a), e23 = spu_shuffle(ob0, ob1, t4b);
+  vec_short8 f01 = spu_shuffle(ob2, ob3, t4a), f23 = spu_shuffle(ob2, ob3, t4b);
+  db_store_row6_u8(pm4,                 spu_shuffle(e01, f01, pat_ll), !no_p, !no_q);
+  db_store_row6_u8(pm4 + ystride_b,     spu_shuffle(e01, f01, pat_hh), !no_p, !no_q);
+  db_store_row6_u8(pm4 + 2 * ystride_b, spu_shuffle(e23, f23, pat_ll), !no_p, !no_q);
+  db_store_row6_u8(pm4 + 3 * ystride_b, spu_shuffle(e23, f23, pat_hh), !no_p, !no_q);
+}
 #endif
 
 static void __attribute__((noinline, noclone)) filter_chroma_edge_4(uint8_t *pix, int xstride, int ystride,
@@ -1610,6 +1943,8 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j
 #ifdef __SPU__
           if (pshift == 1 && bd_shift == 2)
             filter_luma_v4_u16(pix, ls_stride, max_pix, beta, tc[0], no_p[0], no_q[0]);
+          else if (pshift == 0 && bd_shift == 0)
+            filter_luma_v4_u8(pix, ls_stride, beta, tc[0], no_p[0], no_q[0]);
           else
 #endif
           filter_luma_edge_4(pix, px_sz, ls_stride, pshift, bd_shift, max_pix, beta, tc, no_p, no_q);
@@ -1655,6 +1990,8 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j
 #ifdef __SPU__
           if (pshift == 1 && bd_shift == 2 && (((uintptr_t)pix & 15u) == 0u))
             filter_luma_h8_u16(pix, ls_stride, max_pix, beta, tc, no_p, no_q);
+          else if (pshift == 0 && bd_shift == 0 && (((uintptr_t)pix & 7u) == 0u))
+            filter_luma_h8_u8(pix, ls_stride, beta, tc, no_p, no_q);
           else
 #endif
           filter_luma_edge_4(pix, ls_stride, px_sz, pshift, bd_shift, max_pix, beta, tc, no_p, no_q);

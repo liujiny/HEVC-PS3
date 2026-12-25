@@ -114,7 +114,7 @@ static const int8_t spu_epel_filters[8][4] = {
   { -2, 10, 58, -2 }
 };
 
-static const int8_t spu_idct_mat[32][32] = {
+static const int8_t spu_idct_mat[32][32] __attribute__((aligned(16))) = {
   { 64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
     64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64 },
   { 90,  90,  88,  85,  82,  78,  73,  67,  61,  54,  46,  38,  31,  22,  13,   4,
@@ -2107,26 +2107,54 @@ static void __attribute__((optimize("O3"))) spu_idct_cols8(int16_t *p, int H, co
     int max_end = (lim_max * sub + H - 1) / H;
     if (max_end > sub) max_end = sub;
 
-    int nz[16], nnz = 0;
+    static const vec_uchar16 sp_h[8] = {
+      {  0, 1,  0, 1,  0, 1,  0, 1,  0, 1,  0, 1,  0, 1,  0, 1 },
+      {  2, 3,  2, 3,  2, 3,  2, 3,  2, 3,  2, 3,  2, 3,  2, 3 },
+      {  4, 5,  4, 5,  4, 5,  4, 5,  4, 5,  4, 5,  4, 5,  4, 5 },
+      {  6, 7,  6, 7,  6, 7,  6, 7,  6, 7,  6, 7,  6, 7,  6, 7 },
+      {  8, 9,  8, 9,  8, 9,  8, 9,  8, 9,  8, 9,  8, 9,  8, 9 },
+      { 10,11, 10,11, 10,11, 10,11, 10,11, 10,11, 10,11, 10,11 },
+      { 12,13, 12,13, 12,13, 12,13, 12,13, 12,13, 12,13, 12,13 },
+      { 14,15, 14,15, 14,15, 14,15, 14,15, 14,15, 14,15, 14,15 },
+    };
+    vec_short8 rnz[16], me[16], mo[16];
+    int nnz = 0;
     for (int j = 1; j < max_end; j += 2) {
-      if (!vec_s16_is_zero(rrows[j * rstep]))
-        nz[nnz++] = j;
+      vec_short8 rj = rrows[j * rstep];
+      if (!vec_s16_is_zero(rj)) {
+        const vec_short8 mv = *(const vec_short8 *)(const void *)spu_idct_mat[sm * j];
+        rnz[nnz] = rj;
+        me[nnz]  = spu_rlmaska(mv, -8);
+        mo[nnz]  = spu_extend((vec_char16)mv);
+        nnz++;
+      }
     }
-    for (int i = 0; i < shalf; i += 2) {
+    for (int i = 0; i < shalf; i += 4) {
+      const vec_uchar16 p0 = sp_h[i >> 1];
+      const vec_uchar16 p1 = sp_h[(i >> 1) + 1];
       vec_int4 ae0 = z, ao0 = z, ae1 = z, ao1 = z;
+      vec_int4 ae2 = z, ao2 = z, ae3 = z, ao3 = z;
       for (int k = 0; k < nnz; k++) {
-        const int j = nz[k];
-        vec_short8 rj = rrows[j * rstep];
-        const int row = sm * j;
-        vec_short8 vm0 = spu_splats((int16_t)spu_idct_mat[row][i]);
-        vec_short8 vm1 = spu_splats((int16_t)spu_idct_mat[row][i + 1]);
+        vec_short8 rj  = rnz[k];
+        vec_short8 mev = me[k];
+        vec_short8 mod = mo[k];
+        vec_short8 vm0 = spu_shuffle(mev, mev, p0);
+        vec_short8 vm1 = spu_shuffle(mod, mod, p0);
+        vec_short8 vm2 = spu_shuffle(mev, mev, p1);
+        vec_short8 vm3 = spu_shuffle(mod, mod, p1);
         ae0 = spu_mhhadd(rj, vm0, ae0);
         ao0 = spu_madd(rj,   vm0, ao0);
         ae1 = spu_mhhadd(rj, vm1, ae1);
         ao1 = spu_madd(rj,   vm1, ao1);
+        ae2 = spu_mhhadd(rj, vm2, ae2);
+        ao2 = spu_madd(rj,   vm2, ao2);
+        ae3 = spu_mhhadd(rj, vm3, ae3);
+        ao3 = spu_madd(rj,   vm3, ao3);
       }
       o_e[i]     = ae0; o_o[i]     = ao0;
       o_e[i + 1] = ae1; o_o[i + 1] = ao1;
+      o_e[i + 2] = ae2; o_o[i + 2] = ao2;
+      o_e[i + 3] = ae3; o_o[i + 3] = ao3;
     }
     for (int i = shalf - 1; i >= 0; i--) {
       vec_int4 eve = e_e[i], evo = e_o[i];
@@ -2146,39 +2174,84 @@ static void __attribute__((optimize("O3"))) spu_idct_cols8(int16_t *p, int H, co
     const vec_int4 v_min = spu_splats((int32_t)-32768);
     const vec_int4 v_max = spu_splats((int32_t)32767);
 
-    int nz[16], nnz = 0;
+    static const vec_uchar16 sp_hf[8] = {
+      {  0, 1,  0, 1,  0, 1,  0, 1,  0, 1,  0, 1,  0, 1,  0, 1 },
+      {  2, 3,  2, 3,  2, 3,  2, 3,  2, 3,  2, 3,  2, 3,  2, 3 },
+      {  4, 5,  4, 5,  4, 5,  4, 5,  4, 5,  4, 5,  4, 5,  4, 5 },
+      {  6, 7,  6, 7,  6, 7,  6, 7,  6, 7,  6, 7,  6, 7,  6, 7 },
+      {  8, 9,  8, 9,  8, 9,  8, 9,  8, 9,  8, 9,  8, 9,  8, 9 },
+      { 10,11, 10,11, 10,11, 10,11, 10,11, 10,11, 10,11, 10,11 },
+      { 12,13, 12,13, 12,13, 12,13, 12,13, 12,13, 12,13, 12,13 },
+      { 14,15, 14,15, 14,15, 14,15, 14,15, 14,15, 14,15, 14,15 },
+    };
+    vec_short8 rnz[16], me[16], mo[16];
+    int nnz = 0;
     for (int j = 1; j < max_end; j += 2) {
-      if (!vec_s16_is_zero(rrows[j]))
-        nz[nnz++] = j;
+      vec_short8 rj = rrows[j];
+      if (!vec_s16_is_zero(rj)) {
+        const vec_short8 mv = *(const vec_short8 *)(const void *)spu_idct_mat[sm * j];
+        rnz[nnz] = rj;
+        me[nnz]  = spu_rlmaska(mv, -8);
+        mo[nnz]  = spu_extend((vec_char16)mv);
+        nnz++;
+      }
     }
-    for (int i = 0; i < half; i += 2) {
+    for (int i = 0; i < half; i += 4) {
+      const vec_uchar16 p0 = sp_hf[i >> 1];
+      const vec_uchar16 p1 = sp_hf[(i >> 1) + 1];
       vec_int4 ae0 = z, ao0 = z, ae1 = z, ao1 = z;
+      vec_int4 ae2 = z, ao2 = z, ae3 = z, ao3 = z;
       for (int k = 0; k < nnz; k++) {
-        const int j = nz[k];
-        vec_short8 rj = rrows[j];
-        const int row = sm * j;
-        vec_short8 vm0 = spu_splats((int16_t)spu_idct_mat[row][i]);
-        vec_short8 vm1 = spu_splats((int16_t)spu_idct_mat[row][i + 1]);
+        vec_short8 rj  = rnz[k];
+        vec_short8 mev = me[k];
+        vec_short8 mod = mo[k];
+        vec_short8 vm0 = spu_shuffle(mev, mev, p0);
+        vec_short8 vm1 = spu_shuffle(mod, mod, p0);
+        vec_short8 vm2 = spu_shuffle(mev, mev, p1);
+        vec_short8 vm3 = spu_shuffle(mod, mod, p1);
         ae0 = spu_mhhadd(rj, vm0, ae0);
         ao0 = spu_madd(rj,   vm0, ao0);
         ae1 = spu_mhhadd(rj, vm1, ae1);
         ao1 = spu_madd(rj,   vm1, ao1);
+        ae2 = spu_mhhadd(rj, vm2, ae2);
+        ao2 = spu_madd(rj,   vm2, ao2);
+        ae3 = spu_mhhadd(rj, vm3, ae3);
+        ao3 = spu_madd(rj,   vm3, ao3);
       }
-      vec_int4 eve0 = e_e[i],     evo0 = e_o[i];
-      vec_int4 eve1 = e_e[i + 1], evo1 = e_o[i + 1];
-      vec_int4 t1e0 = spu_rlmaska(spu_add(spu_add(eve0, ae0), v_add), -shift);
-      vec_int4 t1o0 = spu_rlmaska(spu_add(spu_add(evo0, ao0), v_add), -shift);
-      *(vec_short8 *)(void *)(p + i * H) = clip_pack_s32_s16(t1e0, t1o0, v_min, v_max);
-      vec_int4 t2e0 = spu_rlmaska(spu_add(spu_sub(eve0, ae0), v_add), -shift);
-      vec_int4 t2o0 = spu_rlmaska(spu_add(spu_sub(evo0, ao0), v_add), -shift);
-      *(vec_short8 *)(void *)(p + (H - 1 - i) * H) = clip_pack_s32_s16(t2e0, t2o0, v_min, v_max);
+      {
+        vec_int4 eve0 = e_e[i],     evo0 = e_o[i];
+        vec_int4 eve1 = e_e[i + 1], evo1 = e_o[i + 1];
+        vec_int4 t1e0 = spu_rlmaska(spu_add(spu_add(eve0, ae0), v_add), -shift);
+        vec_int4 t1o0 = spu_rlmaska(spu_add(spu_add(evo0, ao0), v_add), -shift);
+        *(vec_short8 *)(void *)(p + i * H) = clip_pack_s32_s16(t1e0, t1o0, v_min, v_max);
+        vec_int4 t2e0 = spu_rlmaska(spu_add(spu_sub(eve0, ae0), v_add), -shift);
+        vec_int4 t2o0 = spu_rlmaska(spu_add(spu_sub(evo0, ao0), v_add), -shift);
+        *(vec_short8 *)(void *)(p + (H - 1 - i) * H) = clip_pack_s32_s16(t2e0, t2o0, v_min, v_max);
 
-      vec_int4 t1e1 = spu_rlmaska(spu_add(spu_add(eve1, ae1), v_add), -shift);
-      vec_int4 t1o1 = spu_rlmaska(spu_add(spu_add(evo1, ao1), v_add), -shift);
-      *(vec_short8 *)(void *)(p + (i + 1) * H) = clip_pack_s32_s16(t1e1, t1o1, v_min, v_max);
-      vec_int4 t2e1 = spu_rlmaska(spu_add(spu_sub(eve1, ae1), v_add), -shift);
-      vec_int4 t2o1 = spu_rlmaska(spu_add(spu_sub(evo1, ao1), v_add), -shift);
-      *(vec_short8 *)(void *)(p + (H - 2 - i) * H) = clip_pack_s32_s16(t2e1, t2o1, v_min, v_max);
+        vec_int4 t1e1 = spu_rlmaska(spu_add(spu_add(eve1, ae1), v_add), -shift);
+        vec_int4 t1o1 = spu_rlmaska(spu_add(spu_add(evo1, ao1), v_add), -shift);
+        *(vec_short8 *)(void *)(p + (i + 1) * H) = clip_pack_s32_s16(t1e1, t1o1, v_min, v_max);
+        vec_int4 t2e1 = spu_rlmaska(spu_add(spu_sub(eve1, ae1), v_add), -shift);
+        vec_int4 t2o1 = spu_rlmaska(spu_add(spu_sub(evo1, ao1), v_add), -shift);
+        *(vec_short8 *)(void *)(p + (H - 2 - i) * H) = clip_pack_s32_s16(t2e1, t2o1, v_min, v_max);
+      }
+      {
+        vec_int4 eve2 = e_e[i + 2], evo2 = e_o[i + 2];
+        vec_int4 eve3 = e_e[i + 3], evo3 = e_o[i + 3];
+        vec_int4 t1e2 = spu_rlmaska(spu_add(spu_add(eve2, ae2), v_add), -shift);
+        vec_int4 t1o2 = spu_rlmaska(spu_add(spu_add(evo2, ao2), v_add), -shift);
+        *(vec_short8 *)(void *)(p + (i + 2) * H) = clip_pack_s32_s16(t1e2, t1o2, v_min, v_max);
+        vec_int4 t2e2 = spu_rlmaska(spu_add(spu_sub(eve2, ae2), v_add), -shift);
+        vec_int4 t2o2 = spu_rlmaska(spu_add(spu_sub(evo2, ao2), v_add), -shift);
+        *(vec_short8 *)(void *)(p + (H - 3 - i) * H) = clip_pack_s32_s16(t2e2, t2o2, v_min, v_max);
+
+        vec_int4 t1e3 = spu_rlmaska(spu_add(spu_add(eve3, ae3), v_add), -shift);
+        vec_int4 t1o3 = spu_rlmaska(spu_add(spu_add(evo3, ao3), v_add), -shift);
+        *(vec_short8 *)(void *)(p + (i + 3) * H) = clip_pack_s32_s16(t1e3, t1o3, v_min, v_max);
+        vec_int4 t2e3 = spu_rlmaska(spu_add(spu_sub(eve3, ae3), v_add), -shift);
+        vec_int4 t2o3 = spu_rlmaska(spu_add(spu_sub(evo3, ao3), v_add), -shift);
+        *(vec_short8 *)(void *)(p + (H - 4 - i) * H) = clip_pack_s32_s16(t2e3, t2o3, v_min, v_max);
+      }
     }
   }
 }

@@ -1,4 +1,4 @@
-# Movian HEVC (PS3 Experimental Hardware HEVC Decoder)
+# Movian HEVC (PS3 Experimental HECV Software Decoder With Hardware assist)
 
 [![Platform](https://img.shields.io/badge/Platform-PlayStation%203-blue.svg)](https://en.wikipedia.org/wiki/PlayStation_3)
 [![Architecture](https://img.shields.io/badge/Architecture-Cell%20B.E.%20(SPU)%20%2B%20RSX-lightgrey.svg)](https://en.wikipedia.org/wiki/Cell_(processor))
@@ -6,7 +6,7 @@
 [![Title ID](https://img.shields.io/badge/Title%20ID-HTSS00005-purple.svg)](https://rpcs3.net/)
 [![License](https://img.shields.io/badge/License-GPLv3-red.svg)](LICENSE)
 
-**Movian HEVC** (`PS3-Movian-HEVC`) is an **experimental project** focused on building a hardware-accelerated **H.265 / HEVC (Main & Main 10)** video decoder for the **Sony PlayStation 3**, offloading compute-heavy HEVC decoding stages to the Cell Broadband Engine's **SPUs (Synergistic Processing Units)** and delivering zero-copy planar surfaces directly to the **RSX GPU**.
+**Movian HEVC** (`PS3-Movian-HEVC`) is an **experimental project** focused on building a software decoder with hardware-accelerated **H.265 / HEVC (Main & Main 10)** video decoder for the **Sony PlayStation 3**, offloading compute-heavy HEVC decoding stages to the Cell Broadband Engine's **SPUs (Synergistic Processing Units)** and delivering zero-copy planar surfaces directly to the **RSX GPU**.
 
 ---
 

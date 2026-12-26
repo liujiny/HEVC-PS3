@@ -33,6 +33,7 @@
 #include "ps3_hevc_spu.h"
 
 #define HEVC_SPU_GROUP_PRIO 100
+#define HEVC_ENT_MAX_SPES   3
 
 extern const unsigned char spu_hevc_elf[];
 extern const unsigned int  spu_hevc_elf_size;
@@ -40,6 +41,7 @@ extern const unsigned char spu_hevc_ent_elf[];
 extern const unsigned int  spu_hevc_ent_elf_size;
 
 struct ps3_hevc_spu_pool {
+  int max_spes;
   int num_spes;
   int started;
 
@@ -61,9 +63,11 @@ struct ps3_hevc_spu_pool {
   int                ent_q_created;
   sys_spu_group_t    ent_group;
   int                ent_group_created;
-  sys_spu_thread_t   ent_threads[2];
-  int                ent_thread_init[2];
-  int                ent_thread_conn[2];
+  sys_spu_thread_t   ent_threads[HEVC_ENT_MAX_SPES];
+  int                ent_thread_init[HEVC_ENT_MAX_SPES];
+  int                ent_thread_conn[HEVC_ENT_MAX_SPES];
+  hts_mutex_t        ent_lock;
+  int                ent_lock_init;
 
   uint32_t           seq;
   uint32_t           ent_seq;
@@ -123,6 +127,185 @@ static int ensure_aligned_buf(void **ptr, size_t *cap, size_t needed)
   return 0;
 }
 
+static void stop_spu_groups(ps3_hevc_spu_pool_t *pool)
+{
+  if (pool->ent_started) {
+    for (int i = 0; i < HEVC_ENT_MAX_SPES; i++) {
+      if (pool->ent_thread_init[i]) {
+        sysSpuThreadWriteMb(pool->ent_threads[i], 0);
+        sysSpuThreadWriteMb(pool->ent_threads[i], 0);
+      }
+    }
+    u32 cause = 0, status = 0;
+    sysSpuThreadGroupJoin(pool->ent_group, &cause, &status);
+    pool->ent_started = 0;
+  }
+
+  for (int i = 0; i < HEVC_ENT_MAX_SPES; i++) {
+    if (pool->ent_thread_conn[i]) {
+      sysSpuThreadDisconnectEvent(pool->ent_threads[i], SPU_THREAD_EVENT_USER, HEVC_ENT_EVENT_PORT);
+      pool->ent_thread_conn[i] = 0;
+    }
+    pool->ent_thread_init[i] = 0;
+  }
+
+  if (pool->ent_group_created) {
+    sysSpuThreadGroupDestroy(pool->ent_group);
+    pool->ent_group_created = 0;
+  }
+  pool->num_ent = 0;
+
+  if (pool->started) {
+    for (int i = 0; i < pool->num_spes; i++) {
+      if (pool->thread_init[i]) {
+        sysSpuThreadWriteMb(pool->threads[i], 0);
+        sysSpuThreadWriteMb(pool->threads[i], 0);
+      }
+    }
+    u32 cause = 0, status = 0;
+    sysSpuThreadGroupJoin(pool->group, &cause, &status);
+    pool->started = 0;
+  }
+
+  for (int i = 0; i < HEVC_SPU_MAX_SPES; i++) {
+    if (pool->thread_conn[i]) {
+      sysSpuThreadDisconnectEvent(pool->threads[i], SPU_THREAD_EVENT_USER, HEVC_SPU_EVENT_PORT);
+      pool->thread_conn[i] = 0;
+    }
+    pool->thread_init[i] = 0;
+  }
+
+  if (pool->group_created) {
+    sysSpuThreadGroupDestroy(pool->group);
+    pool->group_created = 0;
+  }
+  pool->num_spes = 0;
+}
+
+static int start_spu_groups(ps3_hevc_spu_pool_t *pool, int want_ent)
+{
+  if (want_ent > HEVC_ENT_MAX_SPES) want_ent = HEVC_ENT_MAX_SPES;
+  if (!pool->ent_image_loaded || !pool->ent_q_created) want_ent = 0;
+
+  if (want_ent > 0) {
+    static const char ent_grp_name[] = "hevc_ent";
+    sysSpuThreadGroupAttribute ent_attr;
+    memset(&ent_attr, 0, sizeof(ent_attr));
+    ent_attr.nsize = sizeof(ent_grp_name);
+    ent_attr.name  = ent_grp_name;
+    ent_attr.type  = SPU_THREAD_GROUP_TYPE_NORMAL;
+    while (want_ent >= 1) {
+      if (sysSpuThreadGroupCreate(&pool->ent_group, (u32)want_ent, HEVC_SPU_GROUP_PRIO, &ent_attr) == 0) {
+        pool->ent_group_created = 1;
+        break;
+      }
+      want_ent--;
+    }
+    if (!pool->ent_group_created)
+      want_ent = 0;
+  }
+
+  static const char grp_name[] = "hevc_spu";
+  sysSpuThreadGroupAttribute grp_attr;
+  memset(&grp_attr, 0, sizeof(grp_attr));
+  grp_attr.nsize = sizeof(grp_name);
+  grp_attr.name  = grp_name;
+  grp_attr.type  = SPU_THREAD_GROUP_TYPE_NORMAL;
+
+  int n_spes = pool->max_spes - want_ent;
+  while (n_spes >= 1) {
+    if (sysSpuThreadGroupCreate(&pool->group, (u32)n_spes, HEVC_SPU_GROUP_PRIO, &grp_attr) == 0) {
+      pool->group_created = 1;
+      break;
+    }
+    n_spes--;
+  }
+  if (!pool->group_created && want_ent > 0) {
+    sysSpuThreadGroupDestroy(pool->ent_group);
+    pool->ent_group_created = 0;
+    want_ent = 0;
+    n_spes = pool->max_spes;
+    while (n_spes >= 1) {
+      if (sysSpuThreadGroupCreate(&pool->group, (u32)n_spes, HEVC_SPU_GROUP_PRIO, &grp_attr) == 0) {
+        pool->group_created = 1;
+        break;
+      }
+      n_spes--;
+    }
+  }
+  if (!pool->group_created) {
+    TRACE(TRACE_ERROR, "PS3_HEVC", "sysSpuThreadGroupCreate failed");
+    return -1;
+  }
+
+  pool->num_spes = n_spes;
+  pool->num_ent  = want_ent;
+
+  for (int i = 0; i < n_spes; i++) {
+    static const char *const thr_names[HEVC_SPU_MAX_SPES] = {
+      "hevc_s0", "hevc_s1", "hevc_s2", "hevc_s3", "hevc_s4", "hevc_s5"
+    };
+    sysSpuThreadAttribute thr_attr;
+    sysSpuThreadArgument  thr_arg;
+    memset(&thr_attr, 0, sizeof(thr_attr));
+    memset(&thr_arg, 0, sizeof(thr_arg));
+    thr_attr.name   = thr_names[i];
+    thr_attr.nsize  = 8;
+    thr_attr.option = SPU_THREAD_ATTR_DEC_SYNC_TB_ENABLE;
+
+    if (sysSpuThreadInitialize(&pool->threads[i], pool->group, (u32)i,
+                               &pool->image, &thr_attr, &thr_arg) != 0 ||
+        sysSpuThreadConnectEvent(pool->threads[i], pool->event_q,
+                                 SPU_THREAD_EVENT_USER, HEVC_SPU_EVENT_PORT) != 0) {
+      TRACE(TRACE_ERROR, "PS3_HEVC", "Pixel SPU thread init/connect(%d) failed", i);
+      stop_spu_groups(pool);
+      return -1;
+    }
+    pool->thread_init[i] = 1;
+    pool->thread_conn[i] = 1;
+  }
+
+  if (sysSpuThreadGroupStart(pool->group) != 0) {
+    TRACE(TRACE_ERROR, "PS3_HEVC", "sysSpuThreadGroupStart failed");
+    stop_spu_groups(pool);
+    return -1;
+  }
+  pool->started = 1;
+
+  if (pool->num_ent > 0) {
+    for (int i = 0; i < pool->num_ent; i++) {
+      static const char *const ent_names[HEVC_ENT_MAX_SPES] = { "hevc_e0", "hevc_e1", "hevc_e2" };
+      sysSpuThreadAttribute thr_attr;
+      sysSpuThreadArgument  thr_arg;
+      memset(&thr_attr, 0, sizeof(thr_attr));
+      memset(&thr_arg, 0, sizeof(thr_arg));
+      thr_attr.name   = ent_names[i];
+      thr_attr.nsize  = 8;
+      thr_attr.option = SPU_THREAD_ATTR_DEC_SYNC_TB_ENABLE;
+
+      if (sysSpuThreadInitialize(&pool->ent_threads[i], pool->ent_group, (u32)i,
+                                 &pool->ent_image, &thr_attr, &thr_arg) != 0 ||
+          sysSpuThreadConnectEvent(pool->ent_threads[i], pool->ent_q,
+                                   SPU_THREAD_EVENT_USER, HEVC_ENT_EVENT_PORT) != 0) {
+        TRACE(TRACE_ERROR, "PS3_HEVC", "Entropy SPU thread init/connect(%d) failed; disabling SPE entropy", i);
+        pool->num_ent = 0;
+        break;
+      }
+      pool->ent_thread_init[i] = 1;
+      pool->ent_thread_conn[i] = 1;
+    }
+    if (pool->num_ent > 0) {
+      if (sysSpuThreadGroupStart(pool->ent_group) != 0) {
+        TRACE(TRACE_ERROR, "PS3_HEVC", "sysSpuThreadGroupStart(ent) failed; disabling SPE entropy");
+        pool->num_ent = 0;
+      } else {
+        pool->ent_started = 1;
+      }
+    }
+  }
+  return 0;
+}
+
 ps3_hevc_spu_pool_t *ps3_hevc_spu_create(int max_spes)
 {
   if (max_spes <= 0 || max_spes > HEVC_SPU_MAX_SPES)
@@ -134,10 +317,12 @@ ps3_hevc_spu_pool_t *ps3_hevc_spu_create(int max_spes)
   ps3_hevc_spu_pool_t *pool = calloc(1, sizeof(*pool));
   if (pool == NULL)
     return NULL;
+  hts_mutex_init(&pool->ent_lock);
+  pool->ent_lock_init = 1;
 
   pool->jobs = memalign(128, (size_t)HEVC_SPU_MAX_SPES * sizeof(hevc_spu_job_t));
-  pool->ent_jobs = memalign(128, 2u * sizeof(hevc_ent_job_t));
-  pool->ent_pack_jobs = memalign(128, 2u * sizeof(hevc_ent_job_t));
+  pool->ent_jobs = memalign(128, (size_t)HEVC_ENT_MAX_SPES * sizeof(hevc_ent_job_t));
+  pool->ent_pack_jobs = memalign(128, (size_t)HEVC_ENT_MAX_SPES * sizeof(hevc_ent_job_t));
   pool->ent_sl_buf = memalign(128, sizeof(hevc_ent_sl_t));
   if (pool->jobs == NULL || pool->ent_jobs == NULL || pool->ent_pack_jobs == NULL || pool->ent_sl_buf == NULL) {
     free(pool->ent_sl_buf);
@@ -148,9 +333,10 @@ ps3_hevc_spu_pool_t *ps3_hevc_spu_create(int max_spes)
     return NULL;
   }
   memset(pool->jobs, 0, (size_t)HEVC_SPU_MAX_SPES * sizeof(hevc_spu_job_t));
-  memset(pool->ent_jobs, 0, 2u * sizeof(hevc_ent_job_t));
-  memset(pool->ent_pack_jobs, 0, 2u * sizeof(hevc_ent_job_t));
+  memset(pool->ent_jobs, 0, (size_t)HEVC_ENT_MAX_SPES * sizeof(hevc_ent_job_t));
+  memset(pool->ent_pack_jobs, 0, (size_t)HEVC_ENT_MAX_SPES * sizeof(hevc_ent_job_t));
   memset(pool->ent_sl_buf, 0, sizeof(hevc_ent_sl_t));
+  pool->max_spes = max_spes;
 
   if (sysSpuImageImport(&pool->image, spu_hevc_elf, SPU_IMAGE_TYPE_USER) != 0) {
     TRACE(TRACE_ERROR, "PS3_HEVC", "sysSpuImageImport failed (%u bytes)", spu_hevc_elf_size);
@@ -183,135 +369,17 @@ ps3_hevc_spu_pool_t *ps3_hevc_spu_create(int max_spes)
     if (max_spes >= 6)      want_ent = 2;
     else if (max_spes >= 4) want_ent = 1;
   }
-
   if (want_ent > 0) {
     memcpy(q_attr.name, "hventq", 7);
-    if (sysEventQueueCreate(&pool->ent_q, &q_attr, SYS_EVENT_QUEUE_KEY_LOCAL, 32) == 0) {
+    if (sysEventQueueCreate(&pool->ent_q, &q_attr, SYS_EVENT_QUEUE_KEY_LOCAL, 32) == 0)
       pool->ent_q_created = 1;
-      static const char ent_grp_name[] = "hevc_ent";
-      sysSpuThreadGroupAttribute ent_attr;
-      memset(&ent_attr, 0, sizeof(ent_attr));
-      ent_attr.nsize = sizeof(ent_grp_name);
-      ent_attr.name  = ent_grp_name;
-      ent_attr.type  = SPU_THREAD_GROUP_TYPE_NORMAL;
-      while (want_ent >= 1) {
-        if (sysSpuThreadGroupCreate(&pool->ent_group, (u32)want_ent, HEVC_SPU_GROUP_PRIO, &ent_attr) == 0) {
-          pool->ent_group_created = 1;
-          break;
-        }
-        want_ent--;
-      }
-      if (!pool->ent_group_created)
-        want_ent = 0;
-    } else {
+    else
       want_ent = 0;
-    }
   }
 
-  static const char grp_name[] = "hevc_spu";
-  sysSpuThreadGroupAttribute grp_attr;
-  memset(&grp_attr, 0, sizeof(grp_attr));
-  grp_attr.nsize = sizeof(grp_name);
-  grp_attr.name  = grp_name;
-  grp_attr.type  = SPU_THREAD_GROUP_TYPE_NORMAL;
-
-  /* Reserve remainder for Pixel SPEs; release entropy SPEs if group create fails */
-  int n_spes = max_spes - want_ent;
-  while (n_spes >= 1) {
-    if (sysSpuThreadGroupCreate(&pool->group, (u32)n_spes, HEVC_SPU_GROUP_PRIO, &grp_attr) == 0) {
-      pool->group_created = 1;
-      break;
-    }
-    n_spes--;
-  }
-  if (!pool->group_created && want_ent > 0) {
-    sysSpuThreadGroupDestroy(pool->ent_group);
-    pool->ent_group_created = 0;
-    want_ent = 0;
-    n_spes = max_spes;
-    while (n_spes >= 1) {
-      if (sysSpuThreadGroupCreate(&pool->group, (u32)n_spes, HEVC_SPU_GROUP_PRIO, &grp_attr) == 0) {
-        pool->group_created = 1;
-        break;
-      }
-      n_spes--;
-    }
-  }
-  if (!pool->group_created) {
-    TRACE(TRACE_ERROR, "PS3_HEVC", "sysSpuThreadGroupCreate failed");
+  if (start_spu_groups(pool, want_ent) != 0) {
     ps3_hevc_spu_destroy(pool);
     return NULL;
-  }
-
-  pool->num_spes = n_spes;
-  pool->num_ent  = want_ent;
-
-  for (int i = 0; i < n_spes; i++) {
-    static const char *const thr_names[HEVC_SPU_MAX_SPES] = {
-      "hevc_s0", "hevc_s1", "hevc_s2", "hevc_s3", "hevc_s4", "hevc_s5"
-    };
-    sysSpuThreadAttribute thr_attr;
-    sysSpuThreadArgument  thr_arg;
-    memset(&thr_attr, 0, sizeof(thr_attr));
-    memset(&thr_arg, 0, sizeof(thr_arg));
-    thr_attr.name   = thr_names[i];
-    thr_attr.nsize  = 8;
-    thr_attr.option = SPU_THREAD_ATTR_DEC_SYNC_TB_ENABLE;
-
-    if (sysSpuThreadInitialize(&pool->threads[i], pool->group, (u32)i,
-                               &pool->image, &thr_attr, &thr_arg) != 0) {
-      TRACE(TRACE_ERROR, "PS3_HEVC", "sysSpuThreadInitialize(%d) failed", i);
-      ps3_hevc_spu_destroy(pool);
-      return NULL;
-    }
-    pool->thread_init[i] = 1;
-
-    if (sysSpuThreadConnectEvent(pool->threads[i], pool->event_q,
-                                 SPU_THREAD_EVENT_USER, HEVC_SPU_EVENT_PORT) != 0) {
-      TRACE(TRACE_ERROR, "PS3_HEVC", "sysSpuThreadConnectEvent(%d) failed", i);
-      ps3_hevc_spu_destroy(pool);
-      return NULL;
-    }
-    pool->thread_conn[i] = 1;
-  }
-
-  if (sysSpuThreadGroupStart(pool->group) != 0) {
-    TRACE(TRACE_ERROR, "PS3_HEVC", "sysSpuThreadGroupStart failed");
-    ps3_hevc_spu_destroy(pool);
-    return NULL;
-  }
-  pool->started = 1;
-
-  if (pool->num_ent > 0) {
-    for (int i = 0; i < pool->num_ent; i++) {
-      static const char *const ent_names[2] = { "hevc_e0", "hevc_e1" };
-      sysSpuThreadAttribute thr_attr;
-      sysSpuThreadArgument  thr_arg;
-      memset(&thr_attr, 0, sizeof(thr_attr));
-      memset(&thr_arg, 0, sizeof(thr_arg));
-      thr_attr.name   = ent_names[i];
-      thr_attr.nsize  = 8;
-      thr_attr.option = SPU_THREAD_ATTR_DEC_SYNC_TB_ENABLE;
-
-      if (sysSpuThreadInitialize(&pool->ent_threads[i], pool->ent_group, (u32)i,
-                                 &pool->ent_image, &thr_attr, &thr_arg) != 0 ||
-          sysSpuThreadConnectEvent(pool->ent_threads[i], pool->ent_q,
-                                   SPU_THREAD_EVENT_USER, HEVC_ENT_EVENT_PORT) != 0) {
-        TRACE(TRACE_ERROR, "PS3_HEVC", "Entropy SPU thread init/connect(%d) failed; disabling SPE entropy", i);
-        pool->num_ent = 0;
-        break;
-      }
-      pool->ent_thread_init[i] = 1;
-      pool->ent_thread_conn[i] = 1;
-    }
-    if (pool->num_ent > 0) {
-      if (sysSpuThreadGroupStart(pool->ent_group) != 0) {
-        TRACE(TRACE_ERROR, "PS3_HEVC", "sysSpuThreadGroupStart(ent) failed; disabling SPE entropy");
-        pool->num_ent = 0;
-      } else {
-        pool->ent_started = 1;
-      }
-    }
   }
 
   TRACE(TRACE_INFO, "PS3_HEVC", "Initialized %d Pixel SPE + %d Entropy SPE workers for H.265 offload",
@@ -319,32 +387,33 @@ ps3_hevc_spu_pool_t *ps3_hevc_spu_create(int max_spes)
   return pool;
 }
 
+int ps3_hevc_spu_set_split(ps3_hevc_spu_pool_t *pool, int want_ent)
+{
+  if (pool == NULL || !pool->ent_image_loaded || !pool->ent_q_created || pool->max_spes < 6)
+    return -1;
+  if (want_ent < 1) want_ent = 1;
+  if (want_ent > HEVC_ENT_MAX_SPES) want_ent = HEVC_ENT_MAX_SPES;
+  if (want_ent == pool->num_ent)
+    return 0;
+
+  int old_pix = pool->num_spes;
+  int old_ent = pool->num_ent;
+  stop_spu_groups(pool);
+  if (start_spu_groups(pool, want_ent) != 0) {
+    start_spu_groups(pool, 2);
+    return -1;
+  }
+  TRACE(TRACE_INFO, "PS3_HEVC", "[SPLIT] %d+%d -> %d+%d (Pixel+Entropy SPEs)",
+        old_pix, old_ent, pool->num_spes, pool->num_ent);
+  return 0;
+}
+
 void ps3_hevc_spu_destroy(ps3_hevc_spu_pool_t *pool)
 {
   if (pool == NULL)
     return;
 
-  if (pool->ent_started) {
-    for (int i = 0; i < 2; i++) {
-      if (pool->ent_thread_init[i]) {
-        sysSpuThreadWriteMb(pool->ent_threads[i], 0);
-        sysSpuThreadWriteMb(pool->ent_threads[i], 0);
-      }
-    }
-    u32 cause = 0, status = 0;
-    sysSpuThreadGroupJoin(pool->ent_group, &cause, &status);
-  }
-
-  for (int i = 0; i < 2; i++) {
-    if (pool->ent_thread_conn[i])
-      sysSpuThreadDisconnectEvent(pool->ent_threads[i], SPU_THREAD_EVENT_USER, HEVC_ENT_EVENT_PORT);
-  }
-
-  if (pool->ent_group_created) {
-    if (!pool->ent_started)
-      sysSpuThreadGroupTerminate(pool->ent_group, 0);
-    sysSpuThreadGroupDestroy(pool->ent_group);
-  }
+  stop_spu_groups(pool);
 
   if (pool->ent_q_created)
     sysEventQueueDestroy(pool->ent_q, SYS_EVENT_QUEUE_FORCE_DESTROY);
@@ -352,33 +421,14 @@ void ps3_hevc_spu_destroy(ps3_hevc_spu_pool_t *pool)
   if (pool->ent_image_loaded)
     sysSpuImageClose(&pool->ent_image);
 
-  if (pool->started) {
-    for (int i = 0; i < pool->num_spes; i++) {
-      if (pool->thread_init[i]) {
-        sysSpuThreadWriteMb(pool->threads[i], 0);
-        sysSpuThreadWriteMb(pool->threads[i], 0);
-      }
-    }
-    u32 cause = 0, status = 0;
-    sysSpuThreadGroupJoin(pool->group, &cause, &status);
-  }
-
-  for (int i = 0; i < HEVC_SPU_MAX_SPES; i++) {
-    if (pool->thread_conn[i])
-      sysSpuThreadDisconnectEvent(pool->threads[i], SPU_THREAD_EVENT_USER, HEVC_SPU_EVENT_PORT);
-  }
-
-  if (pool->group_created) {
-    if (!pool->started)
-      sysSpuThreadGroupTerminate(pool->group, 0);
-    sysSpuThreadGroupDestroy(pool->group);
-  }
-
   if (pool->event_q_created)
     sysEventQueueDestroy(pool->event_q, SYS_EVENT_QUEUE_FORCE_DESTROY);
 
   if (pool->image_loaded)
     sysSpuImageClose(&pool->image);
+
+  if (pool->ent_lock_init)
+    hts_mutex_destroy(&pool->ent_lock);
 
   free(pool->deblock_buf);
   free(pool->sao_buf);
@@ -622,7 +672,50 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
         for (int c = 0; c < 3; c++)
           j->sao_hborder_ea[c] = ptr_to_ea(pool->hborder_buf[c]);
       }
-      dispatch_and_wait(pool, n_spes);
+
+      /* Dynamic 6-SPE SAO work-stealing: if the 2 Entropy SPEs are idle, let
+       * them pull rows from the exact same atomic counter ctr_s_ea. */
+      int n_ent_sao = 0;
+      if (pool->ent_started && pool->num_ent > 0 && pool->ent_pack_jobs != NULL &&
+          hts_mutex_trylock(&pool->ent_lock) == 0) {
+        n_ent_sao = pool->num_ent;
+        uint32_t eseq = ++pool->ent_seq;
+        for (int i = 0; i < n_ent_sao; i++) {
+          hevc_ent_pack_job_t *pj = (hevc_ent_pack_job_t *)(void *)&pool->ent_pack_jobs[i];
+          memset(&pool->ent_pack_jobs[i], 0, sizeof(hevc_ent_job_t));
+          pj->cmd  = HEVC_ENT_CMD_SAO_ROWS;
+          pj->seq  = eseq;
+          pj->pack = pool->jobs[0];
+        }
+      }
+
+      if (n_ent_sao > 0) {
+        __asm__ volatile("sync" ::: "memory");
+        for (int i = 0; i < n_spes; i++) {
+          uint64_t ea = ptr_to_ea(&pool->jobs[i]);
+          sysSpuThreadWriteMb(pool->threads[i], (u32)(ea >> 32));
+          sysSpuThreadWriteMb(pool->threads[i], (u32)(ea & 0xFFFFFFFFu));
+        }
+        for (int i = 0; i < n_ent_sao; i++) {
+          uint64_t ea = ptr_to_ea(&pool->ent_pack_jobs[i]);
+          sysSpuThreadWriteMb(pool->ent_threads[i], (u32)(ea >> 32));
+          sysSpuThreadWriteMb(pool->ent_threads[i], (u32)(ea & 0xFFFFFFFFu));
+        }
+        for (int i = 0; i < n_spes; i++) {
+          sys_event_t ev;
+          if (sysEventQueueReceive(pool->event_q, &ev, 0) == 0)
+            pool->total_ticks += (uint32_t)ev.data_3;
+        }
+        for (int i = 0; i < n_ent_sao; i++) {
+          sys_event_t ev;
+          if (sysEventQueueReceive(pool->ent_q, &ev, 5000000ULL) != 0)
+            break;
+        }
+        __asm__ volatile("sync" ::: "memory");
+        hts_mutex_unlock(&pool->ent_lock);
+      } else {
+        dispatch_and_wait(pool, n_spes);
+      }
       pool->flt_sao_us += (uint64_t)(arch_get_ts() - hb_t1);
     }
   }
@@ -687,6 +780,7 @@ void ps3_hevc_spu_pack_rsx_ent(ps3_hevc_spu_pool_t *pool,
   else if ((uint32_t)n_ent > pairs)
     n_ent = (int)pairs;
 
+  hts_mutex_lock(&pool->ent_lock);
   uint32_t seq = ++pool->ent_seq;
   for (int i = 0; i < n_ent; i++) {
     hevc_ent_pack_job_t *pj = (hevc_ent_pack_job_t *)(void *)&pool->ent_pack_jobs[i];
@@ -727,6 +821,7 @@ void ps3_hevc_spu_pack_rsx_ent(ps3_hevc_spu_pool_t *pool,
   }
 
   __asm__ volatile("sync" ::: "memory");
+  hts_mutex_unlock(&pool->ent_lock);
 }
 
 int ps3_hevc_spu_recon_frame(ps3_hevc_spu_pool_t *pool,
@@ -840,14 +935,16 @@ int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,
   if (count < 1)
     count = 1;
 
+  hts_mutex_lock(&pool->ent_lock);
+  int err = -1;
   uint64_t entries_ea = 0ULL;
   if (is_wpp) {
     uint32_t ne = num_entry_points + 1u;
     if (ne > 512u)
-      return -1;
+      goto ent_out;
     size_t need_e = (size_t)ne * sizeof(hevc_ent_entry_t);
     if (ensure_aligned_buf((void **)&pool->ent_entries_buf, &pool->ent_entries_cap, need_e) != 0)
-      return -1;
+      goto ent_out;
     memcpy(pool->ent_entries_buf, entries, need_e);
     entries_ea = ptr_to_ea(pool->ent_entries_buf);
   }
@@ -864,7 +961,7 @@ int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,
     size_t top_sz  = (size_t)job_tmpl->ctb_height * sizeof(hevc_ent_wpp_top_t);
     if (ensure_aligned_buf((void **)&pool->wpp_sync_buf, &pool->wpp_sync_cap, sync_sz) != 0 ||
         ensure_aligned_buf((void **)&pool->wpp_top_buf, &pool->wpp_top_cap, top_sz) != 0)
-      return -1;
+      goto ent_out;
     memset(pool->wpp_sync_buf, 0, sync_sz);
     __asm__ volatile("dcbf 0,%0" :: "r"(&pool->wpp_sync_buf[job_tmpl->ctb_height]) : "memory");
     sync_ea = ptr_to_ea(pool->wpp_sync_buf);
@@ -896,7 +993,7 @@ int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,
     sysSpuThreadWriteMb(pool->ent_threads[i], (u32)(ea & 0xFFFFFFFFu));
   }
 
-  int err = 0;
+  err = 0;
   for (int i = 0; i < count; i++) {
     sys_event_t ev;
     if (sysEventQueueReceive(pool->ent_q, &ev, 5000000ULL) == 0) {
@@ -910,5 +1007,7 @@ int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,
   }
 
   __asm__ volatile("sync" ::: "memory");
+ent_out:
+  hts_mutex_unlock(&pool->ent_lock);
   return err;
 }

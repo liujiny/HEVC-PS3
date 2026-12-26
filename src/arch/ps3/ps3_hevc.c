@@ -50,7 +50,7 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r72 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r84 (" __DATE__ " " __TIME__ ")"
 
 extern volatile uint32_t glw_ps3_frame_hb;
 extern volatile uint32_t glw_ps3_phase;
@@ -148,6 +148,14 @@ typedef struct ps3_hevc_dec {
   uint64_t             win_spu_prof[7];
   uint64_t             win_ent_prof[6];
   uint64_t             last_flt_prof[3];
+  uint64_t             last_ent_us;
+  uint64_t             last_pix_us;
+  uint64_t             ema_ent_us;
+  uint64_t             ema_pix_us;
+  int                  last_ent_wpp;
+  int                  split_hi_cnt;
+  int                  split_lo_cnt;
+  int                  split_cooldown;
   uint32_t             total_frames;
   uint32_t             win_frames;
   uint32_t             stat_warmup_frames;
@@ -514,6 +522,7 @@ static void ps3_hevc_wait_async(ps3_hevc_dec_t *hd)
     hd->win_spu_wait_us += (uint64_t)(arch_get_ts() - w0);
     hd->win_spu_rec_us  += rec_us;
     hd->win_spu_flt_us  += flt_us;
+    hd->last_pix_us      = rec_us + flt_us;
     for (int i = 0; i < 7; i++)
       hd->win_spu_prof[i] += (uint64_t)prof[i];
   }
@@ -622,6 +631,37 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
   if (desc == NULL) {
     ps3_hevc_flush_pending(hd, 0);
     return 0;
+  }
+
+  /* Dynamic 4+2 <-> 3+3 SPU rebalance while all 6 SPEs are idle (with hysteresis). */
+  if (hd->split_cooldown > 0) {
+    hd->split_cooldown--;
+  } else if (hd->total_frames >= 4 && hd->last_ent_us > 0 && hd->last_pix_us > 0) {
+    hd->ema_ent_us = hd->ema_ent_us ? ((hd->ema_ent_us * 3ULL + hd->last_ent_us) >> 2) : hd->last_ent_us;
+    hd->ema_pix_us = hd->ema_pix_us ? ((hd->ema_pix_us * 3ULL + hd->last_pix_us) >> 2) : hd->last_pix_us;
+    int cur_ent = ps3_hevc_spu_ent_count(hd->spu);
+    if (cur_ent == 2 && hd->last_ent_wpp && hd->ema_ent_us * 20ULL > hd->ema_pix_us * 27ULL) {
+      hd->split_lo_cnt = 0;
+      if (++hd->split_hi_cnt >= 12) {
+        ps3_hevc_spu_set_split(hd->spu, 3);
+        hd->split_hi_cnt = 0;
+        hd->split_cooldown = 45;
+        hd->ema_ent_us = 0;
+        hd->ema_pix_us = 0;
+      }
+    } else if (cur_ent == 3 && hd->ema_pix_us * 10ULL > hd->ema_ent_us * 15ULL) {
+      hd->split_hi_cnt = 0;
+      if (++hd->split_lo_cnt >= 24) {
+        ps3_hevc_spu_set_split(hd->spu, 2);
+        hd->split_lo_cnt = 0;
+        hd->split_cooldown = 30;
+        hd->ema_ent_us = 0;
+        hd->ema_pix_us = 0;
+      }
+    } else {
+      hd->split_hi_cnt = 0;
+      hd->split_lo_cnt = 0;
+    }
   }
 
   /* Dispatch frame N to the 4 Pixel SPEs FIRST when possible, then pack pending
@@ -792,8 +832,11 @@ static int ps3_hevc_spu_ent_cb(void *opaque, const void *raw_desc)
 
   int64_t t0 = arch_get_ts();
   int r = ps3_hevc_spu_ent_frame(hd->spu, &job, d->entries, d->num_entry_points, d->sl);
-  hd->win_spu_ent_us += (uint64_t)(arch_get_ts() - t0);
+  uint64_t ent_us = (uint64_t)(arch_get_ts() - t0);
+  hd->win_spu_ent_us += ent_us;
   if (r == 0) {
+    hd->last_ent_us  = ent_us;
+    hd->last_ent_wpp = (job.entropy_coding_sync_enabled_flag && d->num_entry_points > 0u) ? 1 : 0;
     uint32_t ep[6];
     ps3_hevc_spu_get_ent_prof(hd->spu, ep);
     for (int i = 0; i < 6; i++)

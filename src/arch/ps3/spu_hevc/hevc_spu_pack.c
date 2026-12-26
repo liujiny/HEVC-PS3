@@ -37,9 +37,9 @@ static uint8_t *pk_sao_dst;
 #define hevc_spu_sao_src pk_sao_src
 #define hevc_spu_sao_dst pk_sao_dst
 #else
-extern uint8_t hevc_spu_sao_src[];
-extern uint8_t hevc_spu_sao_dst[];
-extern uint8_t hevc_spu_ls_pix[];
+extern uint8_t hevc_spu_sao_src[] __attribute__((aligned(16)));
+extern uint8_t hevc_spu_sao_dst[] __attribute__((aligned(16)));
+extern uint8_t hevc_spu_ls_pix[]  __attribute__((aligned(16)));
 #endif
 
 #define pack_src_scratch (hevc_spu_ls_pix)

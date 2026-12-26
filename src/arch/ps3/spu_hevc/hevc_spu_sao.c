@@ -32,13 +32,28 @@
 #define SAO_LS_STRIDE  160 /* Bytes per row in LS tile: 16 left pad + up to 65*2 + pad, multiple of 16 */
 #define SAO_LS_ROWS    68  /* 1 top border + 64 CTB rows + 1 bottom border + 2 pad */
 
+#ifdef HEVC_SAO_ENT
+/* Reuse Entropy SPE scratch union (zero extra .bss) */
+extern void hevc_ent_get_sao_arenas(uint8_t **src, uint8_t **dst, uint8_t **pix, uint8_t **dma);
+static uint8_t *ent_sao_src;
+static uint8_t *ent_sao_dst;
+static uint8_t *ent_sao_pix;
+static uint8_t *ent_sao_dma;
+#define hevc_spu_sao_src ent_sao_src
+#define hevc_spu_sao_dst ent_sao_dst
+#define hevc_spu_ls_pix  ent_sao_pix
+#define hevc_spu_ls_dma  ent_sao_dma
+#define SAO_TILE_ATTR __attribute__((noinline, optimize("O2")))
+#else
 /* Shared SPU scratch buffers for SAO and RSX Pack passes (~21.7 KB) */
 uint8_t hevc_spu_sao_src[SAO_LS_ROWS * SAO_LS_STRIDE] __attribute__((aligned(16)));
 uint8_t hevc_spu_sao_dst[SAO_LS_ROWS * SAO_LS_STRIDE] __attribute__((aligned(16)));
 
 /* Reuse Deblock LS arena (`41,472` B + `8,256` B DMA) when SAO is active */
-extern uint8_t hevc_spu_ls_pix[];
-extern uint8_t hevc_spu_ls_dma[];
+extern uint8_t hevc_spu_ls_pix[] __attribute__((aligned(16)));
+extern uint8_t hevc_spu_ls_dma[] __attribute__((aligned(16)));
+#define SAO_TILE_ATTR __attribute__((noinline))
+#endif
 
 #define ls_row_dma   hevc_spu_ls_dma
 #define ls_hb_top    (hevc_spu_ls_pix)
@@ -139,7 +154,7 @@ static void compute_sao_edges(const hevc_spu_job_t *j, int rx, int ry, uint8_t e
   }
 }
 
-static void __attribute__((noinline)) sao_band_filter_tile(int w, int h, int pshift, int bit_depth,
+static void SAO_TILE_ATTR sao_band_filter_tile(int w, int h, int pshift, int bit_depth,
                                  const int16_t offset_val[5], uint8_t band_position)
 {
   const int max_pix = (1 << bit_depth) - 1;
@@ -239,7 +254,7 @@ static void __attribute__((noinline)) sao_band_filter_tile(int w, int h, int psh
  * with column `0` placed at byte offset 16 so neighbor reads at `x = -1`
  * stay inside the 16-byte padded row.
  */
-static void __attribute__((noinline)) sao_edge_filter_tile(int w, int h, int pshift, int bit_depth,
+static void SAO_TILE_ATTR sao_edge_filter_tile(int w, int h, int pshift, int bit_depth,
                                  const int16_t offset_val[5], uint8_t eo,
                                  const uint8_t edges[4])
 {
@@ -315,65 +330,108 @@ static void __attribute__((noinline)) sao_edge_filter_tile(int w, int h, int psh
 #endif
 
   if (pshift == 1 && dx_a >= -1 && dx_b >= -1) {
-    const vec_uchar16 pat_m1 = (vec_uchar16){14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29};
-    const vec_uchar16 pat_p1 = (vec_uchar16){ 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17};
+    static const vec_uchar16 pat_m1 = {14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29};
+    static const vec_uchar16 pat_p1 = { 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17};
+    const int fix_l = (x_start > 0);
+    const int fix_r = (x_end < w);
 
-    /* Aligned 8x 10-bit SPU SIMD fast path (handle unaligned left edge x_start==1) */
-    for (int y = y_start; y < y_end; y++) {
-      const uint16_t *sp = (const uint16_t *)(hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16);
-      const uint16_t *sa = (const uint16_t *)(hevc_spu_sao_src + (y + 1 + dy_a) * SAO_LS_STRIDE + 16);
-      const uint16_t *sb = (const uint16_t *)(hevc_spu_sao_src + (y + 1 + dy_b) * SAO_LS_STRIDE + 16);
-      uint16_t *dp       = (uint16_t *)(hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16);
+#define SAO_EO_CORE_U16(VP, VA, VB) do { \
+    vec_short8 _ca = (vec_short8)spu_sub(spu_cmpgt((VA), (VP)), spu_cmpgt((VP), (VA))); \
+    vec_short8 _cb = (vec_short8)spu_sub(spu_cmpgt((VB), (VP)), spu_cmpgt((VP), (VB))); \
+    vec_short8 _r2 = spu_add(v_two, spu_add(_ca, _cb)); \
+    _r2 = spu_add(_r2, _r2); \
+    vec_uchar16 _sp = spu_or(spu_shuffle((vec_uchar16)_r2, (vec_uchar16)_r2, v_lo_byte), v_hi_lo); \
+    vec_short8 _vo = (vec_short8)spu_shuffle((vec_uchar16)v_lut, (vec_uchar16)v_lut, _sp); \
+    *(vec_short8 *)(dp + x) = spu_clip_s16(spu_add((VP), _vo), v_zero, v_max); \
+} while (0)
 
-      int x = x_start;
-      for (; x < x_end && (x & 7); x++) {
-        int p = sp[x];
-        int a = sa[x + dx_a];
-        int b = sb[x + dx_b];
-        int raw = 2 + ((p > a) - (p < a)) + ((p > b) - (p < b));
-        dp[x] = (uint16_t)clip_i32(p + eo_lut[raw], 0, max_pix);
+    if (eo == 0) {
+      for (int y = y_start; y < y_end; y++) {
+        const uint16_t *sp = (const uint16_t *)(hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16);
+        uint16_t *dp       = (uint16_t *)(hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16);
+        int x = 0;
+        if (w >= 8) {
+          vec_short8 prev = *(const vec_short8 *)(sp - 8);
+          vec_short8 cur  = *(const vec_short8 *)(sp);
+          for (; x + 8 <= w; x += 8) {
+            vec_short8 nxt = *(const vec_short8 *)(sp + x + 8);
+            vec_short8 va  = spu_shuffle(prev, cur, pat_m1);
+            vec_short8 vb  = spu_shuffle(cur, nxt, pat_p1);
+            SAO_EO_CORE_U16(cur, va, vb);
+            prev = cur;
+            cur  = nxt;
+          }
+        }
+        for (; x < w; x++) {
+          int p = sp[x], a = sp[x - 1], b = sp[x + 1];
+          dp[x] = (uint16_t)clip_i32(p + eo_lut[2 + ((p > a) - (p < a)) + ((p > b) - (p < b))], 0, max_pix);
+        }
+        if (fix_l) dp[0]     = sp[0];
+        if (fix_r) dp[w - 1] = sp[w - 1];
       }
-      for (; x + 8 <= x_end; x += 8) {
-        vec_short8 vp = *(const vec_short8 *)(sp + x);
-        /* Construct unaligned neighbor vectors using spu_shuffle from two aligned loads */
-        vec_short8 va_0  = *(const vec_short8 *)(sa + x);
-        vec_short8 va = (dx_a == -1) ? spu_shuffle(*(const vec_short8 *)(sa + x - 8), va_0, pat_m1)
-                      : (dx_a ==  1) ? spu_shuffle(va_0, *(const vec_short8 *)(sa + x + 8), pat_p1)
-                                     : va_0;
-
-        vec_short8 vb_0  = *(const vec_short8 *)(sb + x);
-        vec_short8 vb = (dx_b == -1) ? spu_shuffle(*(const vec_short8 *)(sb + x - 8), vb_0, pat_m1)
-                      : (dx_b ==  1) ? spu_shuffle(vb_0, *(const vec_short8 *)(sb + x + 8), pat_p1)
-                                     : vb_0;
-
-        /* spu_cmpgt returns 0xFFFF (-1) when true, 0 when false */
-        vec_short8 cmp_a = (vec_short8)spu_sub(spu_cmpgt(va, vp), spu_cmpgt(vp, va));
-        vec_short8 cmp_b = (vec_short8)spu_sub(spu_cmpgt(vb, vp), spu_cmpgt(vp, vb));
-        vec_short8 raw   = spu_add(v_two, spu_add(cmp_a, cmp_b));
-
-        /* Double raw idx (0..4 -> 0,2,4,6,8) and OR low-byte flag to form 2-byte shuffle pattern */
-        vec_short8 raw2 = spu_add(raw, raw);
-        vec_uchar16 shuf_base = spu_shuffle((vec_uchar16)raw2, (vec_uchar16)raw2, v_lo_byte);
-        vec_uchar16 shuf_pat  = spu_or(shuf_base, v_hi_lo);
-        vec_short8 voff = (vec_short8)spu_shuffle((vec_uchar16)v_lut, (vec_uchar16)v_lut, shuf_pat);
-
-        vec_short8 vr = spu_clip_s16(spu_add(vp, voff), v_zero, v_max);
-        *(vec_short8 *)(dp + x) = vr;
-      }
-      for (; x < x_end; x++) {
-        int p = sp[x];
-        int a = sa[x + dx_a];
-        int b = sb[x + dx_b];
-        int raw = 2 + ((p > a) - (p < a)) + ((p > b) - (p < b));
-        dp[x] = (uint16_t)clip_i32(p + eo_lut[raw], 0, max_pix);
-      }
+      return;
     }
-    return;
+    if (eo == 1) {
+      for (int y = y_start; y < y_end; y++) {
+        const uint16_t *sp = (const uint16_t *)(hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16);
+        const uint16_t *sa = (const uint16_t *)(hevc_spu_sao_src + y * SAO_LS_STRIDE + 16);
+        const uint16_t *sb = (const uint16_t *)(hevc_spu_sao_src + (y + 2) * SAO_LS_STRIDE + 16);
+        uint16_t *dp       = (uint16_t *)(hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16);
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+          vec_short8 vp = *(const vec_short8 *)(sp + x);
+          vec_short8 va = *(const vec_short8 *)(sa + x);
+          vec_short8 vb = *(const vec_short8 *)(sb + x);
+          SAO_EO_CORE_U16(vp, va, vb);
+        }
+        for (; x < w; x++) {
+          int p = sp[x], a = sa[x], b = sb[x];
+          dp[x] = (uint16_t)clip_i32(p + eo_lut[2 + ((p > a) - (p < a)) + ((p > b) - (p < b))], 0, max_pix);
+        }
+      }
+      return;
+    }
+    /* eo == 2 (135 deg: a=(-1,-1), b=(+1,+1)) or eo == 3 (45 deg: a=(+1,-1), b=(-1,+1)) */
+    {
+      const int rev = (eo == 3);
+      for (int y = y_start; y < y_end; y++) {
+        const uint16_t *sp = (const uint16_t *)(hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16);
+        const uint16_t *sm = (const uint16_t *)(hevc_spu_sao_src + (y + 1 + (rev ?  1 : -1)) * SAO_LS_STRIDE + 16);
+        const uint16_t *sr = (const uint16_t *)(hevc_spu_sao_src + (y + 1 + (rev ? -1 :  1)) * SAO_LS_STRIDE + 16);
+        uint16_t *dp       = (uint16_t *)(hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16);
+        int x = 0;
+        if (w >= 8) {
+          vec_short8 m_prev = *(const vec_short8 *)(sm - 8);
+          vec_short8 m_cur  = *(const vec_short8 *)(sm);
+          vec_short8 r_cur  = *(const vec_short8 *)(sr);
+          for (; x + 8 <= w; x += 8) {
+            vec_short8 vp    = *(const vec_short8 *)(sp + x);
+            vec_short8 r_nxt = *(const vec_short8 *)(sr + x + 8);
+            vec_short8 va    = spu_shuffle(m_prev, m_cur, pat_m1);
+            vec_short8 vb    = spu_shuffle(r_cur, r_nxt, pat_p1);
+            SAO_EO_CORE_U16(vp, va, vb);
+            m_prev = m_cur;
+            m_cur  = *(const vec_short8 *)(sm + x + 8);
+            r_cur  = r_nxt;
+          }
+        }
+        for (; x < w; x++) {
+          int p = sp[x], a = sm[x - 1], b = sr[x + 1];
+          dp[x] = (uint16_t)clip_i32(p + eo_lut[2 + ((p > a) - (p < a)) + ((p > b) - (p < b))], 0, max_pix);
+        }
+        if (fix_l) dp[0]     = sp[0];
+        if (fix_r) dp[w - 1] = sp[w - 1];
+      }
+      return;
+    }
+#undef SAO_EO_CORE_U16
   }
 
   if (pshift == 0 && dx_a >= -1 && dx_b >= -1) {
-    const vec_uchar16 pat_m1 = (vec_uchar16){15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30};
-    const vec_uchar16 pat_p1 = (vec_uchar16){ 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16};
+    static const vec_uchar16 pat_m1 = {15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30};
+    static const vec_uchar16 pat_p1 = { 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16};
+    const int fix_l = (x_start > 0);
+    const int fix_r = (x_end < w);
     const vec_uchar16 v_lut8 = (vec_uchar16){
       (uint8_t)(int8_t)eo_lut[0], (uint8_t)(int8_t)eo_lut[1], 0u,
       (uint8_t)(int8_t)eo_lut[3], (uint8_t)(int8_t)eo_lut[4],
@@ -391,56 +449,101 @@ static void __attribute__((noinline)) sao_edge_filter_tile(int w, int h, int psh
     const vec_uchar16 v_pk8  = (vec_uchar16){1, 3, 5, 7, 9,11,13,15, 17,19,21,23,25,27,29,31};
 #endif
 
-    for (int y = y_start; y < y_end; y++) {
-      const uint8_t *sp = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
-      const uint8_t *sa = hevc_spu_sao_src + (y + 1 + dy_a) * SAO_LS_STRIDE + 16;
-      const uint8_t *sb = hevc_spu_sao_src + (y + 1 + dy_b) * SAO_LS_STRIDE + 16;
-      uint8_t *dp       = hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16;
+#define SAO_EO_CORE_U8(VP, VA, VB) do { \
+    vec_uchar16 _gta = spu_and((vec_uchar16)spu_cmpgt((VP), (VA)), v_one8); \
+    vec_uchar16 _gea = spu_andc(v_one8, (vec_uchar16)spu_cmpgt((VA), (VP))); \
+    vec_uchar16 _gtb = spu_and((vec_uchar16)spu_cmpgt((VP), (VB)), v_one8); \
+    vec_uchar16 _geb = spu_andc(v_one8, (vec_uchar16)spu_cmpgt((VB), (VP))); \
+    vec_uchar16 _raw = (vec_uchar16)spu_add(spu_add((vec_ushort8)_gta, (vec_ushort8)_gea), \
+                                            spu_add((vec_ushort8)_gtb, (vec_ushort8)_geb)); \
+    vec_uchar16 _vof = spu_shuffle(v_lut8, v_lut8, _raw); \
+    vec_uchar16 _neg = (vec_uchar16)spu_cmpgt(_vof, v_127); \
+    vec_short8 _p0 = spu_clip_s16(spu_add((vec_short8)spu_shuffle((VP), (vec_uchar16)v_zero, v_hi8), \
+                                          (vec_short8)spu_shuffle(_vof, _neg, v_hi8)), v_zero, v_max); \
+    vec_short8 _p1 = spu_clip_s16(spu_add((vec_short8)spu_shuffle((VP), (vec_uchar16)v_zero, v_lo8), \
+                                          (vec_short8)spu_shuffle(_vof, _neg, v_lo8)), v_zero, v_max); \
+    *(vec_uchar16 *)(void *)(dp + x) = spu_shuffle((vec_uchar16)_p0, (vec_uchar16)_p1, v_pk8); \
+} while (0)
 
-      int x = x_start;
-      for (; x < x_end && (x & 15); x++) {
-        int p = sp[x];
-        int a = sa[x + dx_a];
-        int b = sb[x + dx_b];
-        int raw = 2 + ((p > a) - (p < a)) + ((p > b) - (p < b));
-        dp[x] = (uint8_t)clip_i32(p + eo_lut[raw], 0, 255);
+    if (eo == 0) {
+      for (int y = y_start; y < y_end; y++) {
+        const uint8_t *sp = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
+        uint8_t *dp       = hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16;
+        int x = 0;
+        if (w >= 16) {
+          vec_uchar16 prev = *(const vec_uchar16 *)(const void *)(sp - 16);
+          vec_uchar16 cur  = *(const vec_uchar16 *)(const void *)(sp);
+          for (; x + 16 <= w; x += 16) {
+            vec_uchar16 nxt = *(const vec_uchar16 *)(const void *)(sp + x + 16);
+            vec_uchar16 va  = spu_shuffle(prev, cur, pat_m1);
+            vec_uchar16 vb  = spu_shuffle(cur, nxt, pat_p1);
+            SAO_EO_CORE_U8(cur, va, vb);
+            prev = cur;
+            cur  = nxt;
+          }
+        }
+        for (; x < w; x++) {
+          int p = sp[x], a = sp[x - 1], b = sp[x + 1];
+          dp[x] = (uint8_t)clip_i32(p + eo_lut[2 + ((p > a) - (p < a)) + ((p > b) - (p < b))], 0, 255);
+        }
+        if (fix_l) dp[0]     = sp[0];
+        if (fix_r) dp[w - 1] = sp[w - 1];
       }
-      for (; x + 16 <= x_end; x += 16) {
-        vec_uchar16 vp   = *(const vec_uchar16 *)(const void *)(sp + x);
-        vec_uchar16 va_0 = *(const vec_uchar16 *)(const void *)(sa + x);
-        vec_uchar16 va   = (dx_a == -1) ? spu_shuffle(*(const vec_uchar16 *)(const void *)(sa + x - 16), va_0, pat_m1)
-                         : (dx_a ==  1) ? spu_shuffle(va_0, *(const vec_uchar16 *)(const void *)(sa + x + 16), pat_p1)
-                                        : va_0;
-        vec_uchar16 vb_0 = *(const vec_uchar16 *)(const void *)(sb + x);
-        vec_uchar16 vb   = (dx_b == -1) ? spu_shuffle(*(const vec_uchar16 *)(const void *)(sb + x - 16), vb_0, pat_m1)
-                         : (dx_b ==  1) ? spu_shuffle(vb_0, *(const vec_uchar16 *)(const void *)(sb + x + 16), pat_p1)
-                                        : vb_0;
-        vec_uchar16 gt_a = spu_and((vec_uchar16)spu_cmpgt(vp, va), v_one8);
-        vec_uchar16 ge_a = spu_andc(v_one8, (vec_uchar16)spu_cmpgt(va, vp));
-        vec_uchar16 gt_b = spu_and((vec_uchar16)spu_cmpgt(vp, vb), v_one8);
-        vec_uchar16 ge_b = spu_andc(v_one8, (vec_uchar16)spu_cmpgt(vb, vp));
-        vec_ushort8 sum_a = spu_add((vec_ushort8)gt_a, (vec_ushort8)ge_a);
-        vec_ushort8 sum_b = spu_add((vec_ushort8)gt_b, (vec_ushort8)ge_b);
-        vec_uchar16 raw   = (vec_uchar16)spu_add(sum_a, sum_b);
-        vec_uchar16 vof   = spu_shuffle(v_lut8, v_lut8, raw);
-        vec_uchar16 vneg  = (vec_uchar16)spu_cmpgt(vof, v_127);
-        vec_short8 p0 = (vec_short8)spu_shuffle(vp, (vec_uchar16)v_zero, v_hi8);
-        vec_short8 p1 = (vec_short8)spu_shuffle(vp, (vec_uchar16)v_zero, v_lo8);
-        vec_short8 o0 = (vec_short8)spu_shuffle(vof, vneg, v_hi8);
-        vec_short8 o1 = (vec_short8)spu_shuffle(vof, vneg, v_lo8);
-        p0 = spu_clip_s16(spu_add(p0, o0), v_zero, v_max);
-        p1 = spu_clip_s16(spu_add(p1, o1), v_zero, v_max);
-        *(vec_uchar16 *)(void *)(dp + x) = spu_shuffle((vec_uchar16)p0, (vec_uchar16)p1, v_pk8);
-      }
-      for (; x < x_end; x++) {
-        int p = sp[x];
-        int a = sa[x + dx_a];
-        int b = sb[x + dx_b];
-        int raw = 2 + ((p > a) - (p < a)) + ((p > b) - (p < b));
-        dp[x] = (uint8_t)clip_i32(p + eo_lut[raw], 0, 255);
-      }
+      return;
     }
-    return;
+    if (eo == 1) {
+      for (int y = y_start; y < y_end; y++) {
+        const uint8_t *sp = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
+        const uint8_t *sa = hevc_spu_sao_src + y * SAO_LS_STRIDE + 16;
+        const uint8_t *sb = hevc_spu_sao_src + (y + 2) * SAO_LS_STRIDE + 16;
+        uint8_t *dp       = hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16;
+        int x = 0;
+        for (; x + 16 <= w; x += 16) {
+          vec_uchar16 vp = *(const vec_uchar16 *)(const void *)(sp + x);
+          vec_uchar16 va = *(const vec_uchar16 *)(const void *)(sa + x);
+          vec_uchar16 vb = *(const vec_uchar16 *)(const void *)(sb + x);
+          SAO_EO_CORE_U8(vp, va, vb);
+        }
+        for (; x < w; x++) {
+          int p = sp[x], a = sa[x], b = sb[x];
+          dp[x] = (uint8_t)clip_i32(p + eo_lut[2 + ((p > a) - (p < a)) + ((p > b) - (p < b))], 0, 255);
+        }
+      }
+      return;
+    }
+    {
+      const int rev = (eo == 3);
+      for (int y = y_start; y < y_end; y++) {
+        const uint8_t *sp = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
+        const uint8_t *sm = hevc_spu_sao_src + (y + 1 + (rev ?  1 : -1)) * SAO_LS_STRIDE + 16;
+        const uint8_t *sr = hevc_spu_sao_src + (y + 1 + (rev ? -1 :  1)) * SAO_LS_STRIDE + 16;
+        uint8_t *dp       = hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16;
+        int x = 0;
+        if (w >= 16) {
+          vec_uchar16 m_prev = *(const vec_uchar16 *)(const void *)(sm - 16);
+          vec_uchar16 m_cur  = *(const vec_uchar16 *)(const void *)(sm);
+          vec_uchar16 r_cur  = *(const vec_uchar16 *)(const void *)(sr);
+          for (; x + 16 <= w; x += 16) {
+            vec_uchar16 vp    = *(const vec_uchar16 *)(const void *)(sp + x);
+            vec_uchar16 r_nxt = *(const vec_uchar16 *)(const void *)(sr + x + 16);
+            vec_uchar16 va    = spu_shuffle(m_prev, m_cur, pat_m1);
+            vec_uchar16 vb    = spu_shuffle(r_cur, r_nxt, pat_p1);
+            SAO_EO_CORE_U8(vp, va, vb);
+            m_prev = m_cur;
+            m_cur  = *(const vec_uchar16 *)(const void *)(sm + x + 16);
+            r_cur  = r_nxt;
+          }
+        }
+        for (; x < w; x++) {
+          int p = sp[x], a = sm[x - 1], b = sr[x + 1];
+          dp[x] = (uint8_t)clip_i32(p + eo_lut[2 + ((p > a) - (p < a)) + ((p > b) - (p < b))], 0, 255);
+        }
+        if (fix_l) dp[0]     = sp[0];
+        if (fix_r) dp[w - 1] = sp[w - 1];
+      }
+      return;
+    }
+#undef SAO_EO_CORE_U8
   }
 
   /* General fallback */
@@ -612,6 +715,9 @@ static void store_sao_tile(const hevc_spu_job_t *j, int c_idx, int x_p, int y_p,
 
 void __attribute__((optimize("O2"))) hevc_spu_sao_rows(const hevc_spu_job_t *j)
 {
+#ifdef HEVC_SAO_ENT
+  hevc_ent_get_sao_arenas(&ent_sao_src, &ent_sao_dst, &ent_sao_pix, &ent_sao_dma);
+#endif
   const int pshift   = (int)j->pixel_shift;
   const int ctb_size = 1 << j->log2_ctb_size;
   const int ctb_w    = (int)j->ctb_width;

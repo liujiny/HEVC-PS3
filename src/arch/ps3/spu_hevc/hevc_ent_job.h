@@ -24,6 +24,7 @@
 
 #define HEVC_ENT_CMD_FRAME    1u
 #define HEVC_ENT_CMD_PACK_RSX 2u
+#define HEVC_ENT_CMD_SAO_ROWS 3u
 #define HEVC_ENT_CMD_STOP     0xFFu
 
 #define HEVC_ENT_EVENT_PORT 2u

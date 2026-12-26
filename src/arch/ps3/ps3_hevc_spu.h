@@ -190,6 +190,7 @@ void ps3_hevc_spu_destroy(ps3_hevc_spu_pool_t *pool);
 
 int ps3_hevc_spu_active_count(const ps3_hevc_spu_pool_t *pool);
 int ps3_hevc_spu_ent_count(const ps3_hevc_spu_pool_t *pool);
+int ps3_hevc_spu_set_split(ps3_hevc_spu_pool_t *pool, int want_ent);
 
 int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,
                            const hevc_ent_job_t *job_tmpl,

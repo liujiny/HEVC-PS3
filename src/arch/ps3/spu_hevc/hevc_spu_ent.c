@@ -187,6 +187,53 @@ static const uint8_t ent_cabac_tables[512 + 4 * 2 * 64 + 4 * 64 + 63] = {
   5,5,5,5,6,6,6,6,7,7,7,7,8,8,8
 };
 
+#if defined(__SPU__)
+/* Packed CABAC transition table: bits 17..24 = RangeLPS, bits 8..14 = lps_next(2p), bits 0..6 = mps_next(2p).
+ * Indexed by [range_bin = (range >> 6) & 3][p = s >> 1]; XOR next state with valMPS = s & 1. */
+static const uint32_t __attribute__((aligned(16))) ent_cabac_p[4][64] = {
+  {
+    0x1000102u, 0x1000004u, 0x1000206u, 0x0F60408u, 0x0E8040Au, 0x0DE080Cu, 0x0D2080Eu, 0x0C80A10u,
+    0x0BE0C12u, 0x0B40E14u, 0x0AA1016u, 0x0A21218u, 0x09A121Au, 0x092161Cu, 0x08A161Eu, 0x0841820u,
+    0x07C1A22u, 0x0761A24u, 0x0701E26u, 0x06A1E28u, 0x066202Au, 0x060202Cu, 0x05C242Eu, 0x0562430u,
+    0x0522632u, 0x04E2634u, 0x04A2A36u, 0x0462A38u, 0x0422C3Au, 0x0402C3Cu, 0x03C2E3Eu, 0x03A3040u,
+    0x0363042u, 0x0343244u, 0x0303446u, 0x02E3448u, 0x02C364Au, 0x02A364Cu, 0x028384Eu, 0x0263A50u,
+    0x0243A52u, 0x0223C54u, 0x0203C56u, 0x01E3C58u, 0x01C3E5Au, 0x01C405Cu, 0x01A405Eu, 0x0184260u,
+    0x0184262u, 0x0164264u, 0x0164466u, 0x0144468u, 0x014466Au, 0x012466Cu, 0x012466Eu, 0x0104870u,
+    0x0104872u, 0x00E4874u, 0x00E4A76u, 0x00E4A78u, 0x00C4A7Au, 0x00C4C7Cu, 0x00C4C7Cu, 0x0047E7Eu,
+  },
+  {
+    0x1600102u, 0x14E0004u, 0x13C0206u, 0x12C0408u, 0x11C040Au, 0x10E080Cu, 0x100080Eu, 0x0F40A10u,
+    0x0E80C12u, 0x0DC0E14u, 0x0D01016u, 0x0C61218u, 0x0BC121Au, 0x0B2161Cu, 0x0AA161Eu, 0x0A01820u,
+    0x0981A22u, 0x0901A24u, 0x08A1E26u, 0x0821E28u, 0x07C202Au, 0x076202Cu, 0x070242Eu, 0x06A2430u,
+    0x0642632u, 0x0602634u, 0x05A2A36u, 0x0562A38u, 0x0522C3Au, 0x04E2C3Cu, 0x04A2E3Eu, 0x0463040u,
+    0x0423042u, 0x03E3244u, 0x03C3446u, 0x0383448u, 0x036364Au, 0x034364Cu, 0x030384Eu, 0x02E3A50u,
+    0x02C3A52u, 0x02A3C54u, 0x0283C56u, 0x0263C58u, 0x0243E5Au, 0x022405Cu, 0x020405Eu, 0x01E4260u,
+    0x01C4262u, 0x01C4264u, 0x01A4466u, 0x0184468u, 0x018466Au, 0x016466Cu, 0x016466Eu, 0x0144870u,
+    0x0124872u, 0x0124874u, 0x0124A76u, 0x0104A78u, 0x0104A7Au, 0x00E4C7Cu, 0x00E4C7Cu, 0x0047E7Eu,
+  },
+  {
+    0x1A00102u, 0x18A0004u, 0x1760206u, 0x1640408u, 0x152040Au, 0x140080Cu, 0x130080Eu, 0x1200A10u,
+    0x1120C12u, 0x1040E14u, 0x0F61016u, 0x0EA1218u, 0x0DE121Au, 0x0D2161Cu, 0x0C8161Eu, 0x0BE1820u,
+    0x0B41A22u, 0x0AC1A24u, 0x0A21E26u, 0x09A1E28u, 0x092202Au, 0x08A202Cu, 0x084242Eu, 0x07E2430u,
+    0x0762632u, 0x0702634u, 0x06C2A36u, 0x0662A38u, 0x0602C3Au, 0x05C2C3Cu, 0x0562E3Eu, 0x0523040u,
+    0x04E3042u, 0x04A3244u, 0x0463446u, 0x0423448u, 0x040364Au, 0x03C364Cu, 0x03A384Eu, 0x0363A50u,
+    0x0343A52u, 0x0323C54u, 0x02E3C56u, 0x02C3C58u, 0x02A3E5Au, 0x028405Cu, 0x026405Eu, 0x0244260u,
+    0x0224262u, 0x0204264u, 0x01E4466u, 0x01E4468u, 0x01C466Au, 0x01A466Cu, 0x018466Eu, 0x0184870u,
+    0x0164872u, 0x0164874u, 0x0144A76u, 0x0144A78u, 0x0124A7Au, 0x0124C7Cu, 0x0104C7Cu, 0x0047E7Eu,
+  },
+  {
+    0x1E00102u, 0x1C60004u, 0x1B00206u, 0x19A0408u, 0x186040Au, 0x172080Cu, 0x15E080Eu, 0x14C0A10u,
+    0x13C0C12u, 0x12C0E14u, 0x11C1016u, 0x10E1218u, 0x100121Au, 0x0F4161Cu, 0x0E8161Eu, 0x0DC1820u,
+    0x0D01A22u, 0x0C61A24u, 0x0BC1E26u, 0x0B21E28u, 0x0AA202Au, 0x0A0202Cu, 0x098242Eu, 0x0902430u,
+    0x08A2632u, 0x0822634u, 0x07C2A36u, 0x0762A38u, 0x0702C3Au, 0x06A2C3Cu, 0x0642E3Eu, 0x0603040u,
+    0x05A3042u, 0x0563244u, 0x0523446u, 0x04E3448u, 0x04A364Au, 0x046364Cu, 0x042384Eu, 0x03E3A50u,
+    0x03C3A52u, 0x0383C54u, 0x0363C56u, 0x0323C58u, 0x0303E5Au, 0x02E405Cu, 0x02C405Eu, 0x02A4260u,
+    0x0284262u, 0x0264264u, 0x0244466u, 0x0224468u, 0x020466Au, 0x01E466Cu, 0x01C466Eu, 0x01C4870u,
+    0x01A4872u, 0x0184874u, 0x0184A76u, 0x0164A78u, 0x0164A7Au, 0x0144C7Cu, 0x0124C7Cu, 0x0047E7Eu,
+  },
+};
+#endif
+
 #define CABAC_ELEMS(ELEM)                     \
   ELEM(SAO_MERGE_FLAG, 1)                     \
   ELEM(SAO_TYPE_IDX, 1)                       \
@@ -339,9 +386,9 @@ static const uint8_t ent_diag_scan8x8_inv[8][8] = {
 #define ENT_MAX_PU_W   512u
 #define ENT_MAX_CB_W   256u
 #define ENT_MAX_CTB_W   64u
-#define ENT_REC_CHUNK  8192u
-#define ENT_BS_WIN     16384u
-#define ENT_BS_GUARD   2048u
+#define ENT_REC_CHUNK  4096u
+#define ENT_BS_WIN     8192u
+#define ENT_BS_GUARD   1024u
 
 #ifdef ENT_HOST_TLS
 #define ENT_PRIV static __thread
@@ -349,15 +396,41 @@ static const uint8_t ent_diag_scan8x8_inv[8][8] = {
 #define ENT_PRIV static
 #endif
 
-ENT_PRIV uint8_t  ls_bs[ENT_BS_WIN + 128]      __attribute__((aligned(128)));
-ENT_PRIV uint8_t  ls_rec[2][ENT_REC_CHUNK]     __attribute__((aligned(128)));
-ENT_PRIV uint8_t  ls_dma_scr[4096]             __attribute__((aligned(128)));
+ENT_PRIV union {
+  struct {
+    uint8_t bs[ENT_BS_WIN + 128];
+    uint8_t rec[2][ENT_REC_CHUNK];
+    uint8_t dma_scr[4096];
+    hevc_ent_mvf_t top_mvf[ENT_MAX_PU_W];
+    hevc_ent_mvf_t col_mvf[ENT_MAX_PU_W + 4];
+    hevc_ent_mvf_t ctb_mvf[16][16];
+    uint8_t row_vbs[16][ENT_MAX_PU_W];
+    uint8_t row_hbs[16][ENT_MAX_PU_W];
+    int8_t  row_qp[8][ENT_MAX_CB_W];
+    uint8_t row_pcm[16][ENT_MAX_PU_W];
+    hevc_ent_mvf_t row_col16[4][128];
+    hevc_spu_sao_ctb_t top_sao[ENT_MAX_CTB_W];
+    hevc_spu_sao_ctb_t row_sao[ENT_MAX_CTB_W];
+  } ent;
+  uint8_t raw[71488]; /* 10880 (sao_src) + 10880 (sao_dst) + 41472 (ls_pix) + 8256 (ls_dma) */
+} ent_ws __attribute__((aligned(128)));
 
-ENT_PRIV hevc_ent_mvf_t ls_top_mvf[ENT_MAX_PU_W]  __attribute__((aligned(16)));
+#define ls_bs        (ent_ws.ent.bs)
+#define ls_rec       (ent_ws.ent.rec)
+#define ls_dma_scr   (ent_ws.ent.dma_scr)
+#define ls_top_mvf   (ent_ws.ent.top_mvf)
+#define ls_col_mvf   (ent_ws.ent.col_mvf)
+#define ls_ctb_mvf   (ent_ws.ent.ctb_mvf)
+#define ls_row_vbs   (ent_ws.ent.row_vbs)
+#define ls_row_hbs   (ent_ws.ent.row_hbs)
+#define ls_row_qp    (ent_ws.ent.row_qp)
+#define ls_row_pcm   (ent_ws.ent.row_pcm)
+#define ls_row_col16 (ent_ws.ent.row_col16)
+#define ls_top_sao   (ent_ws.ent.top_sao)
+#define ls_row_sao   (ent_ws.ent.row_sao)
+
 ENT_PRIV hevc_ent_mvf_t ls_left_mvf[16]           __attribute__((aligned(16)));
-ENT_PRIV hevc_ent_mvf_t ls_ctb_mvf[16][16]        __attribute__((aligned(16)));
 ENT_PRIV hevc_ent_mvf_t ls_tl_mvf                 __attribute__((aligned(16)));
-ENT_PRIV hevc_ent_mvf_t ls_col_mvf[ENT_MAX_PU_W + 4]  __attribute__((aligned(16)));
 
 ENT_PRIV uint8_t ls_top_ipm[ENT_MAX_PU_W];
 ENT_PRIV uint8_t ls_left_ipm[16];
@@ -382,15 +455,6 @@ ENT_PRIV uint8_t ls_ctb_skip[8][8];
 ENT_PRIV uint8_t ls_top_ctd[ENT_MAX_CB_W];
 ENT_PRIV uint8_t ls_left_ctd[8];
 ENT_PRIV uint8_t ls_ctb_ctd[8][8];
-
-ENT_PRIV uint8_t ls_row_vbs[16][ENT_MAX_PU_W]   __attribute__((aligned(16)));
-ENT_PRIV uint8_t ls_row_hbs[16][ENT_MAX_PU_W]   __attribute__((aligned(16)));
-ENT_PRIV int8_t  ls_row_qp[8][ENT_MAX_CB_W]     __attribute__((aligned(16)));
-ENT_PRIV uint8_t ls_row_pcm[16][ENT_MAX_PU_W]   __attribute__((aligned(16)));
-ENT_PRIV hevc_ent_mvf_t ls_row_col16[4][128]    __attribute__((aligned(16)));
-
-ENT_PRIV hevc_spu_sao_ctb_t     ls_top_sao[ENT_MAX_CTB_W]  __attribute__((aligned(16)));
-ENT_PRIV hevc_spu_sao_ctb_t     ls_row_sao[ENT_MAX_CTB_W]  __attribute__((aligned(16)));
 ENT_PRIV hevc_spu_deblock_ctb_t ls_row_db[ENT_MAX_CTB_W]   __attribute__((aligned(16)));
 ENT_PRIV hevc_spu_ctu_entry_t   ls_row_ctu[ENT_MAX_CTB_W]  __attribute__((aligned(16)));
 
@@ -618,6 +682,30 @@ static inline __attribute__((always_inline)) int
 get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
                    uint8_t * __restrict__ state)
 {
+#if defined(__SPU__)
+  uint32_t s    = *state;
+  uint32_t r_hi = (uint32_t)(*p_range) << 17;
+  uint32_t low  = (uint32_t)(*p_low);
+  uint32_t e    = ent_cabac_p[(r_hi >> 23) & 3u][s >> 1];
+  uint32_t lps_sh = e & 0x01FE0000u;
+  uint32_t vm   = s & 1u;
+  uint32_t r_mps = r_hi - lps_sh;
+  uint32_t lps_mask = -(uint32_t)(low > r_mps);
+  low  -= r_mps & lps_mask;
+  r_hi  = lps_mask ? lps_sh : r_mps;
+  uint32_t s_mps = e & 0x7Fu;
+  uint32_t s_lps = (e >> 8) & 0x7Fu;
+  *state = (uint8_t)((lps_mask ? s_lps : s_mps) ^ vm);
+  int bit = (int)((vm ^ lps_mask) & 1u);
+  int shift = __builtin_clz(r_hi) - 6;
+  r_hi <<= shift;
+  low  <<= shift;
+  if (__builtin_expect(!(low & CABAC_MASK), 0))
+    low = (uint32_t)ent_cabac_refill2_fast(&gs.cc, (int32_t)low);
+  *p_range = (int32_t)(r_hi >> 17);
+  *p_low   = (int32_t)low;
+  return bit;
+#else
   int s = *state;
   int32_t range = *p_range;
   int32_t low   = *p_low;
@@ -626,16 +714,14 @@ get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
 
   range -= RangeLPS;
   int r_sh = range << (CABAC_BITS + 1);
-  int lps_mask = (r_sh - low) >> 31;
+  int lps_mask = -(int)((uint32_t)low > (uint32_t)r_sh);
   low     -= r_sh & lps_mask;
   range    = lps_mask ? RangeLPS : range;
   s       ^= lps_mask;
   *state   = tbl[H264_MLPS_STATE_OFFSET + 128 + s];
   int bit  = s & 1;
 
-#if defined(__SPU__)
-  int shift = __builtin_clz((unsigned)range) - 23;
-#elif defined(__GNUC__)
+#if defined(__GNUC__)
   int shift = (range > 0) ? (__builtin_clz((unsigned)range) - 23) : 9;
 #else
   int shift = tbl[H264_NORM_SHIFT_OFFSET + range];
@@ -647,6 +733,7 @@ get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
   *p_range = range;
   *p_low   = low;
   return bit;
+#endif
 }
 
 static inline __attribute__((always_inline)) int
@@ -662,7 +749,7 @@ get_cabac_reg(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
 
   range -= RangeLPS;
   int r_sh = range << (CABAC_BITS + 1);
-  lps_mask = (r_sh - low) >> 31;
+  lps_mask = -(int)((uint32_t)low > (uint32_t)r_sh);
   low     -= r_sh & lps_mask;
   range   = lps_mask ? RangeLPS : range;
   s       ^= lps_mask;
@@ -1993,6 +2080,187 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
         }
       }
       uint8_t *scf_state = &gs.cabac_state[SIGNIFICANT_COEFF_FLAG_OFFSET + scf];
+      uint32_t sig_mask = 0;
+#if defined(__SPU__)
+      if (cmp_row != 0 && n_end > 0) {
+        vec_uint4 sv;
+        uint32_t sc_cur;
+        if (cmp_row >= 4) {
+          sv = (vec_uint4){ (uint32_t)scf_state[2], 0u, 0u, 0u };
+          sc_cur = 0u;
+        } else {
+          sv = (vec_uint4){ (uint32_t)scf_state[0], (uint32_t)scf_state[1], (uint32_t)scf_state[2], 0u };
+          sc_cur = sig_ctx_p2[scan_idx][cmp_row - 1] << ((15 - n_end) * 2);
+        }
+        uint32_t r_hi = (uint32_t)rc_range << 17;
+        uint32_t low  = (uint32_t)rc_low;
+        uint32_t cnt  = (uint32_t)n_end;
+        const uint8_t *bs  = gs.cc.bytestream;
+        const uint8_t *lim = gs.cc.refill_lim;
+        for (;;) {
+          uint32_t need_refill = 0;
+          __asm__ volatile (
+            /* $56=idx4 $57=s $58=off $59=vm $60=nidx4 $61=same $62=s_old
+             * $63=q $64=pat $65=p/sh $66=t0 $67=t1 $68=t2 $69=t3 $70=t4
+             * $71=t5 $72=mask_lps $73=seven $74=mask_65k */
+            "ilhu   $72, 510\n\t"
+            "il     $74, 768\n\t"
+            "rotmi  $56, %[sc_cur], -28\n\t"
+            "andi   $56, $56, 12\n\t"
+            "rotqby $57, %[sv], $56\n\t"
+            "rotmi  $66, %[r_hi], -15\n\t"
+            "and    $66, $66, $74\n\t"
+            "a      $67, $57, $57\n\t"
+            "andi   $67, $67, 252\n\t"
+            "or     $58, $66, $67\n\t"
+            ".p2align 3\n"
+            ".Lsig_loop_%=:\n\t"
+            "andi   $59, $57, 1\n\t"
+            "lqx    $63, %[tbl], $58\n\t"
+            "shli   %[sig_mask], %[sig_mask], 1\n\t"
+            "cwd    $64, 0($56)\n\t"
+            "shli   %[sc_cur], %[sc_cur], 2\n\t"
+            "hbrp\n\t"
+            "ai     %[cnt], %[cnt], -1\n\t"
+            "lnop\n\t"
+            "rotmi  $60, %[sc_cur], -28\n\t"
+            "lnop\n\t"
+            "nop    127\n\t"
+            "lnop\n\t"
+            "andi   $60, $60, 12\n\t"
+            "rotqby $65, $63, $58\n\t"
+            "nop    127\n\t"
+            "lnop\n\t"
+            "ceq    $61, $60, $56\n\t"
+            "rotqby $62, %[sv], $60\n\t"
+            "ori    $56, $60, 0\n\t"
+            "hbrp\n\t"
+            "and    $66, $65, $72\n\t"                  /* lps_sh */
+            "lnop\n\t"
+            "rotmi  $67, $65, -8\n\t"                   /* s_lps */
+            "lnop\n\t"
+            "sf     $68, $66, %[r_hi]\n\t"              /* r_mps */
+            "lnop\n\t"
+            "andi   $69, $65, 127\n\t"                  /* s_mps */
+            "lnop\n\t"
+            "clgt   $70, %[low], $68\n\t"                /* lm */
+            "hbrr   .Lsig_br_%=, .Lsig_loop_%= \n\t"
+            "andi   $67, $67, 127\n\t"                  /* s_lps */
+            "lnop\n\t"
+            "selb   %[r_hi], $68, $66, $70\n\t"         /* r_hi */
+            "lnop\n\t"
+            "and    $71, $68, $70\n\t"                  /* t_sub */
+            "lnop\n\t"
+            "clz    $65, %[r_hi]\n\t"                   /* sh */
+            "lnop\n\t"
+            "selb   $69, $69, $67, $70\n\t"             /* s_new */
+            "lnop\n\t"
+            "ai     $65, $65, -6\n\t"                   /* sh */
+            "lnop\n\t"
+            "xor    $69, $69, $59\n\t"                  /* s_new */
+            "lnop\n\t"
+            "shl    %[r_hi], %[r_hi], $65\n\t"
+            "lnop\n\t"
+            "sf     %[low], $71, %[low]\n\t"
+            "shufb  %[sv], $69, %[sv], $64\n\t"
+            "rotmi  $66, %[r_hi], -15\n\t"              /* r_bin */
+            "lnop\n\t"
+            "shl    %[low], %[low], $65\n\t"
+            "lnop\n\t"
+            "selb   $57, $62, $69, $61\n\t"             /* s */
+            "lnop\n\t"
+            "and    $66, $66, $74\n\t"                  /* r_bin */
+            "lnop\n\t"
+            "a      $67, $57, $57\n\t"                  /* s_off */
+            "lnop\n\t"
+            "xor    $68, $59, $70\n\t"                  /* tb */
+            "lnop\n\t"
+            "andi   $67, $67, 252\n\t"                  /* s_off */
+            "lnop\n\t"
+            "andi   $68, $68, 1\n\t"                    /* tb */
+            "lnop\n\t"
+            "or     $58, $66, $67\n\t"
+            "brhz   %[low], .Lsig_refill_%= \n\t"
+            "or     %[sig_mask], %[sig_mask], $68\n\t"
+            ".Lsig_br_%=:\n\t"
+            "brnz   %[cnt], .Lsig_loop_%= \n\t"
+            "br     .Lsig_done_%= \n"
+            ".Lsig_refill_%=:\n\t"
+            "or     %[sig_mask], %[sig_mask], $68\n\t"
+            "clgt   $66, %[lim], %[bs]\n\t"
+            "brz    $66, .Lsig_slide_%= \n\t"
+            "il     $73, 7\n\t"
+            "ai     $66, %[low], -1\n\t"
+            "xor    $66, $66, %[low]\n\t"
+            "clz    $65, $66\n\t"
+            "sfi    $65, $65, 15\n\t"
+            "cgti   $67, $65, 7\n\t"
+            "selb   $65, $65, $73, $67\n\t"
+            "lqd    $63, 0(%[bs])\n\t"
+            "ai     $67, %[bs], 1\n\t"
+            "lqd    $64, 0($67)\n\t"
+            "ai     $66, %[bs], 13\n\t"
+            "ai     $67, %[bs], 14\n\t"
+            "rotqby $69, $63, $66\n\t"
+            "rotqby $70, $64, $67\n\t"
+            "ila    $66, 65535\n\t"
+            "andi   $69, $69, 255\n\t"
+            "andi   $70, $70, 255\n\t"
+            "shli   $69, $69, 9\n\t"
+            "a      $70, $70, $70\n\t"
+            "a      $69, $69, $70\n\t"
+            "sf     $69, $66, $69\n\t"
+            "shl    $69, $69, $65\n\t"
+            "a      %[low], %[low], $69\n\t"
+            "ai     %[bs], %[bs], 2\n\t"
+            "brnz   %[cnt], .Lsig_loop_%= \n\t"
+            "br     .Lsig_done_%= \n"
+            ".Lsig_slide_%=:\n\t"
+            "il     %[need_refill], 1\n\t"
+            ".p2align 3\n"
+            ".Lsig_done_%=:"
+            : [r_hi] "+r" (r_hi), [low] "+r" (low), [sv] "+r" (sv),
+              [sc_cur] "+r" (sc_cur), [cnt] "+r" (cnt), [sig_mask] "+r" (sig_mask),
+              [bs] "+r" (bs), [need_refill] "+r" (need_refill)
+            : [lim] "r" (lim), [tbl] "r" (ent_cabac_p)
+            : "memory",
+              "$56","$57","$58","$59","$60","$61","$62","$63","$64","$65",
+              "$66","$67","$68","$69","$70","$71","$72","$73","$74"
+          );
+          if (__builtin_expect(!need_refill, 1))
+            break;
+          gs.cc.bytestream = bs;
+          low = (uint32_t)ent_cabac_refill2_low(&gs.cc, (int32_t)low);
+          bs = gs.cc.bytestream;
+          lim = gs.cc.refill_lim;
+          if (cnt == 0)
+            break;
+        }
+        gs.cc.bytestream = bs;
+        rc_range = (int32_t)(r_hi >> 17);
+        rc_low   = (int32_t)low;
+        if (cmp_row >= 4) {
+          scf_state[2] = (uint8_t)spu_extract(sv, 0);
+        } else {
+          scf_state[0] = (uint8_t)spu_extract(sv, 0);
+          scf_state[1] = (uint8_t)spu_extract(sv, 1);
+          scf_state[2] = (uint8_t)spu_extract(sv, 2);
+        }
+        sig_mask <<= 1;
+      } else if (cmp_row == 0 && n_end > 0) {
+        const uint8_t *sc4 = sig_ctx_4x4[scan_idx];
+        for (int n = n_end; n > 0; n--) {
+          uint32_t b = (uint32_t)get_cabac_reg_fast(&rc_low, &rc_range, &scf_state[sc4[n]]);
+          sig_mask = (sig_mask << 1) | b;
+        }
+        sig_mask <<= 1;
+      }
+      while (sig_mask) {
+        int pos = 31 - __builtin_clz(sig_mask);
+        sig_idx[nb_sig++] = (uint8_t)pos;
+        sig_mask ^= (1u << pos);
+      }
+#else
       if (cmp_row >= 4) {
         uint8_t s_loc = scf_state[2];
         for (int n = n_end; n > 0; n--) {
@@ -2013,6 +2281,8 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             sig_idx[nb_sig++] = (uint8_t)n;
         }
       }
+      (void)sig_mask;
+#endif
       if (nb_sig > 0) implicit_nz = 0;
       if (implicit_nz == 0) {
         if (j->transform_skip_context_enabled && (tskip || gs.cu_tq_bypass))
@@ -2039,11 +2309,180 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       uint32_t gt1_mask = 0;
       int g1_lim = (nb_sig > 8) ? 8 : nb_sig;
       uint8_t *const g1_base = &gs.cabac_state[COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + (ctx_set << 2) + (c_idx ? 16 : 0)];
+#if defined(__SPU__)
+      if (g1_lim > 0) {
+        vec_uint4 gv = (vec_uint4){ (uint32_t)g1_base[0], (uint32_t)g1_base[1],
+                                    (uint32_t)g1_base[2], (uint32_t)g1_base[3] };
+        uint32_t r_hi = (uint32_t)rc_range << 17;
+        uint32_t low  = (uint32_t)rc_low;
+        uint32_t cnt  = (uint32_t)g1_lim;
+        uint32_t idx4 = 4u;
+        uint32_t bit_shl = 1u;
+        const uint8_t *bs  = gs.cc.bytestream;
+        const uint8_t *lim = gs.cc.refill_lim;
+        for (;;) {
+          uint32_t need_refill = 0;
+          __asm__ volatile (
+            /* $56=tidx $57=s $58=off $59=vm $63=q $64=pat $65=p/sh
+             * $66=t0 $67=t1 $68=t2 $69=t3 $70=t4 $71=t5 $72=mask_lps
+             * $73=four $74=seven/mask_65k */
+            "ilhu   $72, 510\n\t"
+            "il     $73, 4\n\t"
+            "il     $74, 768\n\t"
+            "rotqby $57, %[gv], %[idx4]\n\t"
+            "rotmi  $66, %[r_hi], -15\n\t"
+            "and    $66, $66, $74\n\t"
+            "a      $67, $57, $57\n\t"
+            "andi   $67, $67, 252\n\t"
+            "or     $58, $66, $67\n\t"
+            ".p2align 3\n"
+            ".Lg1_loop_%=:\n\t"
+            "andi   $59, $57, 1\n\t"
+            "lqx    $63, %[tbl], $58\n\t"
+            "ai     %[cnt], %[cnt], -1\n\t"
+            "cwd    $64, 0(%[idx4])\n\t"
+            "ai     $66, %[idx4], -4\n\t"               /* ti */
+            "hbrp\n\t"
+            "nop    127\n\t"
+            "lnop\n\t"
+            "clgti  $66, $66, 7\n\t"                    /* ti */
+            "lnop\n\t"
+            "nop    127\n\t"
+            "lnop\n\t"
+            "andc   $66, $73, $66\n\t"                  /* tinc */
+            "rotqby $65, $63, $58\n\t"
+            "nop    127\n\t"
+            "lnop\n\t"
+            "a      $56, %[idx4], $66\n\t"              /* tidx */
+            "hbrp\n\t"
+            "nop    127\n\t"
+            "lnop\n\t"
+            "and    $66, $65, $72\n\t"                  /* lps_sh */
+            "lnop\n\t"
+            "rotmi  $67, $65, -8\n\t"                   /* s_lps */
+            "lnop\n\t"
+            "sf     $68, $66, %[r_hi]\n\t"              /* r_mps */
+            "lnop\n\t"
+            "andi   $69, $65, 127\n\t"                  /* s_mps */
+            "lnop\n\t"
+            "clgt   $70, %[low], $68\n\t"                /* lm */
+            "hbrr   .Lg1_br_%=, .Lg1_loop_%= \n\t"
+            "andi   $67, $67, 127\n\t"                  /* s_lps */
+            "lnop\n\t"
+            "selb   %[r_hi], $68, $66, $70\n\t"         /* r_hi */
+            "lnop\n\t"
+            "and    $71, $68, $70\n\t"                  /* t_sub */
+            "lnop\n\t"
+            "clz    $65, %[r_hi]\n\t"                   /* sh */
+            "lnop\n\t"
+            "selb   $69, $69, $67, $70\n\t"             /* s_new */
+            "lnop\n\t"
+            "ai     $65, $65, -6\n\t"                   /* sh */
+            "lnop\n\t"
+            "xor    $69, $69, $59\n\t"                  /* s_new */
+            "lnop\n\t"
+            "shl    %[r_hi], %[r_hi], $65\n\t"
+            "lnop\n\t"
+            "sf     %[low], $71, %[low]\n\t"
+            "shufb  %[gv], $69, %[gv], $64\n\t"
+            "xor    $68, $59, $70\n\t"                  /* tb */
+            "lnop\n\t"
+            "shl    %[low], %[low], $65\n\t"
+            "lnop\n\t"
+            "andi   $68, $68, 1\n\t"                    /* tb */
+            "lnop\n\t"
+            "rotmi  $66, %[r_hi], -15\n\t"              /* r_bin */
+            "lnop\n\t"
+            "ceqi   $68, $68, 0\n\t"                    /* tbz */
+            "lnop\n\t"
+            "and    $66, $66, $74\n\t"                  /* r_bin */
+            "lnop\n\t"
+            "and    %[idx4], $56, $68\n\t"
+            "lnop\n\t"
+            "andc   $67, %[bit_shl], $68\n\t"           /* t_sh */
+            "lnop\n\t"
+            "a      %[bit_shl], %[bit_shl], %[bit_shl]\n\t"
+            "rotqby $57, %[gv], %[idx4]\n\t"
+            "or     %[gt1_mask], %[gt1_mask], $67\n\t"
+            "lnop\n\t"
+            "nop    127\n\t"
+            "lnop\n\t"
+            "a      $67, $57, $57\n\t"                  /* s_off */
+            "lnop\n\t"
+            "andi   $67, $67, 252\n\t"                  /* s_off */
+            "lnop\n\t"
+            "brhz   %[low], .Lg1_refill_%= \n\t"
+            "or     $58, $66, $67\n\t"
+            ".Lg1_br_%=:\n\t"
+            "brnz   %[cnt], .Lg1_loop_%= \n\t"
+            "br     .Lg1_done_%= \n"
+            ".Lg1_refill_%=:\n\t"
+            "or     $58, $66, $67\n\t"
+            "clgt   $66, %[lim], %[bs]\n\t"
+            "brz    $66, .Lg1_slide_%= \n\t"
+            "ai     $66, %[low], -1\n\t"
+            "xor    $66, $66, %[low]\n\t"
+            "clz    $65, $66\n\t"
+            "il     $66, 7\n\t"
+            "sfi    $65, $65, 15\n\t"
+            "cgti   $67, $65, 7\n\t"
+            "selb   $65, $65, $66, $67\n\t"
+            "lqd    $63, 0(%[bs])\n\t"
+            "ai     $67, %[bs], 1\n\t"
+            "lqd    $64, 0($67)\n\t"
+            "ai     $66, %[bs], 13\n\t"
+            "ai     $67, %[bs], 14\n\t"
+            "rotqby $69, $63, $66\n\t"
+            "rotqby $70, $64, $67\n\t"
+            "ila    $66, 65535\n\t"
+            "andi   $69, $69, 255\n\t"
+            "andi   $70, $70, 255\n\t"
+            "shli   $69, $69, 9\n\t"
+            "a      $70, $70, $70\n\t"
+            "a      $69, $69, $70\n\t"
+            "sf     $69, $66, $69\n\t"
+            "shl    $69, $69, $65\n\t"
+            "a      %[low], %[low], $69\n\t"
+            "ai     %[bs], %[bs], 2\n\t"
+            "brnz   %[cnt], .Lg1_loop_%= \n\t"
+            "br     .Lg1_done_%= \n"
+            ".Lg1_slide_%=:\n\t"
+            "il     %[need_refill], 1\n\t"
+            ".p2align 3\n"
+            ".Lg1_done_%=:"
+            : [r_hi] "+r" (r_hi), [low] "+r" (low), [gv] "+r" (gv),
+              [idx4] "+r" (idx4), [cnt] "+r" (cnt), [bit_shl] "+r" (bit_shl),
+              [gt1_mask] "+r" (gt1_mask), [bs] "+r" (bs), [need_refill] "+r" (need_refill)
+            : [lim] "r" (lim), [tbl] "r" (ent_cabac_p)
+            : "memory",
+              "$56","$57","$58","$59","$63","$64","$65",
+              "$66","$67","$68","$69","$70","$71","$72","$73","$74"
+          );
+          if (__builtin_expect(!need_refill, 1))
+            break;
+          gs.cc.bytestream = bs;
+          low = (uint32_t)ent_cabac_refill2_low(&gs.cc, (int32_t)low);
+          bs = gs.cc.bytestream;
+          lim = gs.cc.refill_lim;
+          if (cnt == 0)
+            break;
+        }
+        gs.cc.bytestream = bs;
+        rc_range = (int32_t)(r_hi >> 17);
+        rc_low   = (int32_t)low;
+        greater1_ctx = (int)(idx4 >> 2);
+        g1_base[0] = (uint8_t)spu_extract(gv, 0);
+        g1_base[1] = (uint8_t)spu_extract(gv, 1);
+        g1_base[2] = (uint8_t)spu_extract(gv, 2);
+        g1_base[3] = (uint8_t)spu_extract(gv, 3);
+      }
+#else
       for (int m = 0; m < g1_lim; m++) {
         int g1 = get_cabac_reg_fast(&rc_low, &rc_range, &g1_base[greater1_ctx]);
         gt1_mask |= ((uint32_t)g1 << m);
         greater1_ctx = g1 ? 0 : (greater1_ctx + ((uint32_t)(greater1_ctx - 1) < 2u));
       }
+#endif
       int fg1_idx = gt1_mask ? __builtin_ctz(gt1_mask) : -1;
       int first_nz_cg = sig_idx[nb_sig - 1], last_nz_cg = sig_idx[0];
       int sign_hidden = !(gs.cu_tq_bypass || erdpcm ||
@@ -3231,8 +3670,16 @@ int hevc_spu_ent_run(const hevc_ent_job_t *j)
 #ifndef HEVC_ENT_HOST_TEST
 void hevc_ent_get_pack_arenas(uint8_t **pix, uint8_t **src, uint8_t **dst)
 {
-  *pix = ls_bs;      /* 16,512 B >= 16,384 B (2 x 8192 B) */
-  *src = ls_rec[0];  /*  8,192 B >=  8,192 B (2 x 4096 B) */
-  *dst = ls_rec[1];  /*  8,192 B >=  4,352 B (2 x 2176 B) */
+  *pix = ent_ws.raw;          /* 16,384 B (2 x 8192 B) */
+  *src = ent_ws.raw + 16384;  /*  8,192 B (2 x 4096 B) */
+  *dst = ent_ws.raw + 24576;  /*  4,352 B (2 x 2176 B) */
+}
+
+void hevc_ent_get_sao_arenas(uint8_t **src, uint8_t **dst, uint8_t **pix, uint8_t **dma)
+{
+  *src = ent_ws.raw;                       /* 10,880 B */
+  *dst = ent_ws.raw + 10880;               /* 10,880 B */
+  *pix = ent_ws.raw + 21760;               /* 41,472 B */
+  *dma = ent_ws.raw + 21760 + 41472;       /*  8,256 B */
 }
 #endif

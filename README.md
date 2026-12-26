@@ -1,4 +1,4 @@
-# Movian HEVC (PS3 Experimental HECV Software Decoder With Hardware assist)
+# Movian HEVC (PS3 Experimental HEVC Software Decoder With Hardware assist)
 
 [![Platform](https://img.shields.io/badge/Platform-PlayStation%203-blue.svg)](https://en.wikipedia.org/wiki/PlayStation_3)
 [![Architecture](https://img.shields.io/badge/Architecture-Cell%20B.E.%20(SPU)%20%2B%20RSX-lightgrey.svg)](https://en.wikipedia.org/wiki/Cell_(processor))

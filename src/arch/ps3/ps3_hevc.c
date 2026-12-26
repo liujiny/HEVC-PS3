@@ -283,9 +283,10 @@ static hevc_cell_pool_t *cell_pool_create(int w, int h)
   } mi_sys = { 0, 0 };
   Lv2Syscall1(352, (uint64_t)&mi_sys);
 
-  while (nslots >= 3) {
+  while (nslots >= 2) {
     tot_sz = HEVC_MB_ROUND_UP(slot_sz * (size_t)nslots);
-    /* Preserve >= 8MB headroom before dropping 6->4, and >= 5MB (LOW_MEM_LOW_WATER) before 4->3 */
+    /* Preserve >= 8MB headroom before dropping 6->4, >= 5MB before 4->3, >= 2MB before 3->2,
+     * and >= 1MB before allocating a 2-slot fallback pool so GameOS is not starved. */
     if (nslots > 4 && mi_sys.avail < (uint32_t)(tot_sz + (8u << 20))) {
       nslots -= 2;
       continue;
@@ -293,6 +294,13 @@ static hevc_cell_pool_t *cell_pool_create(int w, int h)
     if (nslots == 4 && mi_sys.avail < (uint32_t)(tot_sz + (5u << 20))) {
       nslots = 3;
       continue;
+    }
+    if (nslots == 3 && mi_sys.avail < (uint32_t)(tot_sz + (2u << 20))) {
+      nslots = 2;
+      continue;
+    }
+    if (nslots == 2 && mi_sys.avail < (uint32_t)(tot_sz + (1u << 20))) {
+      break;
     }
     if (sysMemoryAllocate(tot_sz, SYS_MEMORY_PAGE_SIZE_1M, &sys_addr) == 0)
       break;
@@ -1210,20 +1218,36 @@ static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *v
     video_deliver_frame(vd, &fi);
   } else {
     /* Let libswscale convert rare/non-420 formats if slot exhausted */
-    if (vd->vd_convert_width != w || vd->vd_convert_height != h) {
+    if (vd->vd_convert_width != w || vd->vd_convert_height != h ||
+        vd->vd_convert_pixfmt != frame->format ||
+        vd->vd_convert_frame == NULL || vd->vd_convert_frame->data[0] == NULL) {
       sws_freeContext(vd->vd_sws);
       vd->vd_sws = sws_getContext(w, h, frame->format, w, h, AV_PIX_FMT_YUV420P,
                                   SWS_POINT, NULL, NULL, NULL);
-      vd->vd_convert_width  = w;
-      vd->vd_convert_height = h;
+      if (vd->vd_convert_frame == NULL)
+        vd->vd_convert_frame = av_frame_alloc();
+      if (vd->vd_sws == NULL || vd->vd_convert_frame == NULL) {
+        vd->vd_convert_width  = 0;
+        vd->vd_convert_height = 0;
+        vd->vd_convert_pixfmt = AV_PIX_FMT_NONE;
+        return 0;
+      }
       av_frame_unref(vd->vd_convert_frame);
       vd->vd_convert_frame->width  = w;
       vd->vd_convert_frame->height = h;
       vd->vd_convert_frame->format = AV_PIX_FMT_YUV420P;
-      if (av_frame_get_buffer(vd->vd_convert_frame, 16) < 0)
+      if (av_frame_get_buffer(vd->vd_convert_frame, 32) < 0) {
+        vd->vd_convert_width  = 0;
+        vd->vd_convert_height = 0;
+        vd->vd_convert_pixfmt = AV_PIX_FMT_NONE;
         return 0;
+      }
+      vd->vd_convert_width  = w;
+      vd->vd_convert_height = h;
+      vd->vd_convert_pixfmt = frame->format;
     }
-    if (vd->vd_sws != NULL) {
+    if (vd->vd_sws != NULL && vd->vd_convert_frame != NULL &&
+        vd->vd_convert_frame->data[0] != NULL) {
       sws_scale(vd->vd_sws, (const uint8_t *const *)frame->data, frame->linesize,
                 0, h, vd->vd_convert_frame->data, vd->vd_convert_frame->linesize);
       fi.fi_data[0]  = vd->vd_convert_frame->data[0];

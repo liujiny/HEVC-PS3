@@ -285,18 +285,15 @@ static hevc_cell_pool_t *cell_pool_create(int w, int h)
 
   while (nslots >= 2) {
     tot_sz = HEVC_MB_ROUND_UP(slot_sz * (size_t)nslots);
-    /* Preserve >= 8MB headroom before dropping 6->4, >= 5MB before 4->3, >= 2MB before 3->2,
-     * and >= 1MB before allocating a 2-slot fallback pool so GameOS is not starved. */
+    /* Preserve >= 8MB headroom before dropping 6->4 and >= 5MB before 4->3.
+     * Prefer 3 slots whenever sysMemoryAllocate succeeds (GLW holds 2 slots in
+     * flight, so 2 slots causes busy timeouts); only drop 3->2 on real alloc failure. */
     if (nslots > 4 && mi_sys.avail < (uint32_t)(tot_sz + (8u << 20))) {
       nslots -= 2;
       continue;
     }
     if (nslots == 4 && mi_sys.avail < (uint32_t)(tot_sz + (5u << 20))) {
       nslots = 3;
-      continue;
-    }
-    if (nslots == 3 && mi_sys.avail < (uint32_t)(tot_sz + (2u << 20))) {
-      nslots = 2;
       continue;
     }
     if (nslots == 2 && mi_sys.avail < (uint32_t)(tot_sz + (1u << 20))) {

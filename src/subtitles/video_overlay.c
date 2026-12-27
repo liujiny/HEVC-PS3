@@ -196,6 +196,75 @@ calculate_subtitle_duration(int txt_len)
 
 
 /**
+ * Extract plain display text from an embedded ASS/SSA packet in-place.
+ * Handles both full "Dialogue:" lines (9 commas) and MKV packet format
+ * "ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text" (8 commas),
+ * strips {...} override tags, and converts \N/\n/\h escapes safely.
+ */
+static int
+extract_ass_cleartext(char *str)
+{
+  char *p = str;
+  int commas = 8;
+  int drawing = 0;
+
+  if(!strncmp(p, "Dialogue:", 9)) {
+    p += 9;
+    commas = 9;
+  }
+
+  for(int c = 0; c < commas; c++) {
+    p = strchr(p, ',');
+    if(p == NULL)
+      return 0;
+    p++;
+  }
+
+  char *dst = str;
+  while(*p != '\0') {
+    if(*p == '{') {
+      const char *end = strchr(p + 1, '}');
+      if(end == NULL)
+        break;
+      /* Track ASS vector drawing mode (\p1..\p9 vs \p0) so drawing paths
+         are not printed as raw coordinates on screen. */
+      for(const char *t = p + 1; t + 1 < end; t++) {
+        if(t[0] == '\\' && t[1] == 'p' && t + 2 < end &&
+           t[2] >= '0' && t[2] <= '9') {
+          drawing = (t[2] != '0');
+        }
+      }
+      p = (char *)end + 1;
+      continue;
+    }
+    if(drawing) {
+      p++;
+      continue;
+    }
+    if(*p == '\\' && (p[1] == 'N' || p[1] == 'n')) {
+      *dst++ = '\n';
+      p += 2;
+      continue;
+    }
+    if(*p == '\\' && p[1] == 'h') {
+      *dst++ = ' ';
+      p += 2;
+      continue;
+    }
+    *dst++ = *p++;
+  }
+  *dst = '\0';
+
+  /* Ignore empty or whitespace-only results (e.g. drawing-only events). */
+  for(const char *s = str; *s != '\0'; s++) {
+    if(*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n')
+      return 1;
+  }
+  return 0;
+}
+
+
+/**
  *
  */
 void
@@ -221,15 +290,28 @@ video_overlay_decode(media_pipe_t *mp, media_buf_t *mb)
     int offset = 0;
     char *str;
 
+    if(mb->mb_data == NULL || mb->mb_size == 0)
+      return;
+
     if(mb->mb_codecid == AV_CODEC_ID_MOV_TEXT) {
-      if(mb->mb_size < 2)
+      if(mb->mb_size <= 2)
 	return;
       offset = 2;
     }
 
     str = malloc(mb->mb_size + 1 - offset);
+    if(str == NULL)
+      return;
     memcpy(str, mb->mb_data + offset, mb->mb_size - offset);
     str[mb->mb_size - offset] = 0;
+
+    if(mb->mb_codecid == AV_CODEC_ID_ASS ||
+       mb->mb_codecid == AV_CODEC_ID_SSA) {
+      if(!extract_ass_cleartext(str)) {
+        free(str);
+        return;
+      }
+    }
 
     video_overlay_t *vo;
     vo = video_overlay_render_cleartext(str, mb->mb_pts,

@@ -1584,59 +1584,88 @@ static int boundary_strength(const hevc_ent_mvf_t *curr, const hevc_ent_mvf_t *n
   return 1;
 }
 
-static void deblocking_boundary_strengths(int x0, int y0, int log2_tr_sz)
+static void __attribute__((optimize("O2")))
+deblocking_boundary_strengths(int x0, int y0, int log2_tr_sz)
 {
   const uint32_t tp0 = ent_prof_ticks();
   int tr_sz = 1 << log2_tr_sz;
   int l2pu = gs.log2_min_pu, l2tu = gs.log2_min_tb;
-  int is_intra = mvf_at(x0 >> l2pu, y0 >> l2pu)->pred_flag == HEVC_ENT_PF_INTRA;
+  int xctb_pu = gs.x_ctb >> l2pu, yctb_pu = gs.y_ctb >> l2pu;
+  int xctb_tu = gs.x_ctb >> l2tu, yctb_tu = gs.y_ctb >> l2tu;
+  int lx0_pu = (x0 >> l2pu) - xctb_pu, ly0_pu = (y0 >> l2pu) - yctb_pu;
+  int is_intra = (ls_ctb_mvf[ly0_pu][lx0_pu].pred_flag == HEVC_ENT_PF_INTRA);
 
   if (y0 > 0 && !(y0 & 7)) {
-    int yp_pu = (y0 - 1) >> l2pu, yq_pu = y0 >> l2pu;
-    int yp_tu = (y0 - 1) >> l2tu, yq_tu = y0 >> l2tu;
-    int y_bs  = (y0 - gs.y_ctb) >> 2;
-    for (int i = 0; i < tr_sz; i += 4) {
-      int x_pu = (x0 + i) >> l2pu, x_tu = (x0 + i) >> l2tu;
-      const hevc_ent_mvf_t *top  = mvf_at(x_pu, yp_pu);
-      const hevc_ent_mvf_t *curr = mvf_at(x_pu, yq_pu);
-      int bs;
-      if (curr->pred_flag == HEVC_ENT_PF_INTRA || top->pred_flag == HEVC_ENT_PF_INTRA) bs = 2;
-      else if (cbf_at(x_tu, yq_tu) || cbf_at(x_tu, yp_tu)) bs = 1;
-      else bs = boundary_strength(curr, top);
-      ls_row_hbs[y_bs][(x0 + i) >> 2] = (uint8_t)bs;
+    int y_bs = (y0 - gs.y_ctb) >> 2;
+    if (is_intra) {
+      fill_u8_span(&ls_row_hbs[y_bs][x0 >> 2], 2, tr_sz >> 2);
+    } else {
+      int yq_pu = y0 >> l2pu, yp_pu = (y0 - 1) >> l2pu;
+      int yq_tu = y0 >> l2tu, yp_tu = (y0 - 1) >> l2tu;
+      const hevc_ent_mvf_t *curr_row = ls_ctb_mvf[yq_pu - yctb_pu];
+      const hevc_ent_mvf_t *top_row  = (yp_pu < yctb_pu) ? ls_top_mvf : ls_ctb_mvf[yp_pu - yctb_pu];
+      int top_x_off = (yp_pu < yctb_pu) ? 0 : xctb_pu;
+      const uint8_t *curr_cbf = ls_ctb_cbf[yq_tu - yctb_tu];
+      const uint8_t *top_cbf  = (yp_tu < yctb_tu) ? ls_top_cbf : ls_ctb_cbf[yp_tu - yctb_tu];
+      int top_xt_off = (yp_tu < yctb_tu) ? 0 : xctb_tu;
+      uint8_t *dst_hbs = ls_row_hbs[y_bs];
+      for (int i = 0; i < tr_sz; i += 4) {
+        int px = x0 + i;
+        int x_pu = px >> l2pu, x_tu = px >> l2tu;
+        const hevc_ent_mvf_t *curr = &curr_row[x_pu - xctb_pu];
+        const hevc_ent_mvf_t *top  = &top_row[x_pu - top_x_off];
+        int bs;
+        if (top->pred_flag == HEVC_ENT_PF_INTRA) bs = 2;
+        else if (curr_cbf[x_tu - xctb_tu] || top_cbf[x_tu - top_xt_off]) bs = 1;
+        else bs = boundary_strength(curr, top);
+        dst_hbs[px >> 2] = (uint8_t)bs;
+      }
     }
   }
   if (x0 > 0 && !(x0 & 7)) {
-    int xp_pu = (x0 - 1) >> l2pu, xq_pu = x0 >> l2pu;
-    int xp_tu = (x0 - 1) >> l2tu, xq_tu = x0 >> l2tu;
-    int x_bs  = x0 >> 2;
-    for (int i = 0; i < tr_sz; i += 4) {
-      int y_pu = (y0 + i) >> l2pu, y_tu = (y0 + i) >> l2tu;
-      int y_bs = ((y0 + i) - gs.y_ctb) >> 2;
-      const hevc_ent_mvf_t *left = mvf_at(xp_pu, y_pu);
-      const hevc_ent_mvf_t *curr = mvf_at(xq_pu, y_pu);
-      int bs;
-      if (curr->pred_flag == HEVC_ENT_PF_INTRA || left->pred_flag == HEVC_ENT_PF_INTRA) bs = 2;
-      else if (cbf_at(xq_tu, y_tu) || cbf_at(xp_tu, y_tu)) bs = 1;
-      else bs = boundary_strength(curr, left);
-      ls_row_vbs[y_bs][x_bs] = (uint8_t)bs;
+    int x_bs = x0 >> 2;
+    int y_bs0 = (y0 - gs.y_ctb) >> 2;
+    if (is_intra) {
+      int n = tr_sz >> 2;
+      for (int k = 0; k < n; k++)
+        ls_row_vbs[y_bs0 + k][x_bs] = 2;
+    } else {
+      int xq_pu = x0 >> l2pu, xp_pu = (x0 - 1) >> l2pu;
+      int xq_tu = x0 >> l2tu, xp_tu = (x0 - 1) >> l2tu;
+      int lx_c = xq_pu - xctb_pu, lx_l = xp_pu - xctb_pu;
+      int lxt_c = xq_tu - xctb_tu, lxt_l = xp_tu - xctb_tu;
+      int left_outside_pu = (lx_l < 0), left_outside_tu = (lxt_l < 0);
+      for (int i = 0; i < tr_sz; i += 4) {
+        int py = y0 + i;
+        int ly_pu = (py >> l2pu) - yctb_pu;
+        int ly_tu = (py >> l2tu) - yctb_tu;
+        const hevc_ent_mvf_t *curr = &ls_ctb_mvf[ly_pu][lx_c];
+        const hevc_ent_mvf_t *left = left_outside_pu ? &ls_left_mvf[ly_pu] : &ls_ctb_mvf[ly_pu][lx_l];
+        int bs;
+        if (left->pred_flag == HEVC_ENT_PF_INTRA) bs = 2;
+        else if (ls_ctb_cbf[ly_tu][lxt_c] || (left_outside_tu ? ls_left_cbf[ly_tu] : ls_ctb_cbf[ly_tu][lxt_l])) bs = 1;
+        else bs = boundary_strength(curr, left);
+        ls_row_vbs[y_bs0 + (i >> 2)][x_bs] = (uint8_t)bs;
+      }
     }
   }
   if (log2_tr_sz > l2pu && !is_intra && gs.cu_part_mode != PART_2Nx2N) {
     for (int j = 8; j < tr_sz; j += 8) {
-      int yp_pu = (y0 + j - 1) >> l2pu, yq_pu = (y0 + j) >> l2pu;
-      int y_bs  = ((y0 + j) - gs.y_ctb) >> 2;
+      int lyp = ((y0 + j - 1) >> l2pu) - yctb_pu;
+      int lyq = ((y0 + j) >> l2pu) - yctb_pu;
+      int y_bs = ((y0 + j) - gs.y_ctb) >> 2;
       for (int i = 0; i < tr_sz; i += 4) {
-        int x_pu = (x0 + i) >> l2pu;
-        ls_row_hbs[y_bs][(x0 + i) >> 2] = (uint8_t)boundary_strength(mvf_at(x_pu, yq_pu), mvf_at(x_pu, yp_pu));
+        int lx = ((x0 + i) >> l2pu) - xctb_pu;
+        ls_row_hbs[y_bs][(x0 + i) >> 2] = (uint8_t)boundary_strength(&ls_ctb_mvf[lyq][lx], &ls_ctb_mvf[lyp][lx]);
       }
     }
     for (int j = 0; j < tr_sz; j += 4) {
-      int y_pu = (y0 + j) >> l2pu;
+      int ly = ((y0 + j) >> l2pu) - yctb_pu;
       int y_bs = ((y0 + j) - gs.y_ctb) >> 2;
       for (int i = 8; i < tr_sz; i += 8) {
-        int xp_pu = (x0 + i - 1) >> l2pu, xq_pu = (x0 + i) >> l2pu;
-        ls_row_vbs[y_bs][(x0 + i) >> 2] = (uint8_t)boundary_strength(mvf_at(xq_pu, y_pu), mvf_at(xp_pu, y_pu));
+        int lxp = ((x0 + i - 1) >> l2pu) - xctb_pu;
+        int lxq = ((x0 + i) >> l2pu) - xctb_pu;
+        ls_row_vbs[y_bs][(x0 + i) >> 2] = (uint8_t)boundary_strength(&ls_ctb_mvf[ly][lxq], &ls_ctb_mvf[ly][lxp]);
       }
     }
   }
@@ -1788,17 +1817,18 @@ static int ent_mvd_decode_reg(int32_t * __restrict__ p_low, int32_t rc_range)
   return get_cabac_bypass_sign_reg(p_low, rc_range, -ret);
 }
 
-static void ent_mvd_coding(void)
+static void __attribute__((noinline))
+ent_mvd_coding_r(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range)
 {
-  int32_t ml = ent_low, mr = ent_range;
+  int32_t ml = *p_low, mr = *p_range;
   int x = get_cabac_reg(&ml, &mr, &gs.cabac_state[ABS_MVD_GREATER0_FLAG_OFFSET]);
   int y = get_cabac_reg(&ml, &mr, &gs.cabac_state[ABS_MVD_GREATER0_FLAG_OFFSET]);
   if (x) x += get_cabac_reg(&ml, &mr, &gs.cabac_state[ABS_MVD_GREATER1_FLAG_OFFSET + 1]);
   if (y) y += get_cabac_reg(&ml, &mr, &gs.cabac_state[ABS_MVD_GREATER1_FLAG_OFFSET + 1]);
   gs.mvd_x = (x == 2) ? (int16_t)ent_mvd_decode_reg(&ml, mr) : (x == 1 ? (int16_t)get_cabac_bypass_sign_reg(&ml, mr, -1) : 0);
   gs.mvd_y = (y == 2) ? (int16_t)ent_mvd_decode_reg(&ml, mr) : (y == 1 ? (int16_t)get_cabac_bypass_sign_reg(&ml, mr, -1) : 0);
-  ent_low   = ml;
-  ent_range = mr;
+  *p_low   = ml;
+  *p_range = mr;
 }
 
 /* ---------- Emit Intra Prediction Op & Residual Coding ---------- */
@@ -2949,9 +2979,7 @@ static void hls_prediction_unit(int x0, int y0, int nPbW, int nPbH, int log2_cb_
     if (pred_idc != PRED_L1) {
       if (j->rpl[0].nb_refs) cur_mv.ref_idx0 = (int8_t)ent_ref_idx_lx_decode_r(&rc_low, &rc_range, j->rpl[0].nb_refs);
       cur_mv.pred_flag = HEVC_ENT_PF_L0;
-      RC_FLUSH();
-      ent_mvd_coding();
-      RC_SYNC();
+      ent_mvd_coding_r(&rc_low, &rc_range);
       int mvp_flag = RC_CABAC(MVP_LX_FLAG_OFFSET);
       luma_mv_mvp_mode_lx(x0, y0, nPbW, nPbH, &cur_mv, mvp_flag, 0);
       cur_mv.mv[0].x += gs.mvd_x;
@@ -2962,9 +2990,7 @@ static void hls_prediction_unit(int x0, int y0, int nPbW, int nPbH, int log2_cb_
       if (j->mvd_l1_zero_flag && pred_idc == PRED_BI) {
         gs.mvd_x = 0; gs.mvd_y = 0;
       } else {
-        RC_FLUSH();
-        ent_mvd_coding();
-        RC_SYNC();
+        ent_mvd_coding_r(&rc_low, &rc_range);
       }
       cur_mv.pred_flag += HEVC_ENT_PF_L1;
       int mvp_flag = RC_CABAC(MVP_LX_FLAG_OFFSET);

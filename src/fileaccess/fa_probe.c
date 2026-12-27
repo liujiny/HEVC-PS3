@@ -75,8 +75,9 @@ codecname(enum AVCodecID id)
     return "SRT";
   case AV_CODEC_ID_WEBVTT:
     return "WebVTT";
-  case AV_CODEC_ID_SSA:
   case AV_CODEC_ID_ASS:
+    return "ASS";
+  case AV_CODEC_ID_SSA:
     return "SSA";
 
   default:
@@ -580,24 +581,29 @@ fa_lavf_load_meta(metadata_t *md, AVFormatContext *fctx,
 	tn = ++atrack;
 	break;
       case AVMEDIA_TYPE_SUBTITLE:
-	if((codec == NULL || avctx == NULL) &&
-	   par->codec_id != AV_CODEC_ID_TEXT &&
-	   par->codec_id != AV_CODEC_ID_MOV_TEXT &&
-	   par->codec_id != AV_CODEC_ID_SUBRIP &&
-	   par->codec_id != AV_CODEC_ID_SRT &&
-	   par->codec_id != AV_CODEC_ID_WEBVTT &&
-	   par->codec_id != AV_CODEC_ID_ASS &&
-	   par->codec_id != AV_CODEC_ID_SSA) {
-	  /* Media without a usable decoder (e.g. unsupported bitmap subtitle) must not
-	     appear as an embedded subtitle track; otherwise its binary payload
-	     is passed to the cleartext overlay renderer and crashes the player.
-	     Plaintext/SRT/ASS streams are rendered natively by Movian. */
-	  TRACE(TRACE_DEBUG, "Probe",
-		" Ignoring unsupported subtitle stream #%d (codec %s)",
-		i, codecname(par->codec_id));
-	  if(avctx != NULL)
-	    avcodec_free_context(&avctx);
-	  continue;
+	if(codec == NULL || avctx == NULL) {
+	  /* Allow safe text-based subtitles handled natively by video_overlay.c
+	     and DVD SPU handled by dvdspu.c even when FFmpeg subtitle decoders
+	     are disabled; drop bitmap formats without a decoder to avoid
+	     feeding binary payloads to the cleartext renderer. */
+	  switch(par->codec_id) {
+	  case AV_CODEC_ID_TEXT:
+	  case AV_CODEC_ID_MOV_TEXT:
+	  case AV_CODEC_ID_SUBRIP:
+	  case AV_CODEC_ID_SRT:
+	  case AV_CODEC_ID_WEBVTT:
+	  case AV_CODEC_ID_ASS:
+	  case AV_CODEC_ID_SSA:
+	  case AV_CODEC_ID_DVD_SUBTITLE:
+	    break;
+	  default:
+	    TRACE(TRACE_DEBUG, "Probe",
+		  " Ignoring unsupported subtitle stream #%d (codec %s)",
+		  i, codecname(par->codec_id));
+	    if(avctx != NULL)
+	      avcodec_free_context(&avctx);
+	    continue;
+	  }
 	}
 	tn = ++strack;
 	break;

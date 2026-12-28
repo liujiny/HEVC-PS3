@@ -1821,6 +1821,14 @@ fa_parent(char *dst, size_t dstlen, const char *url)
     *x = 0;
     parent = x + 3;
   } else {
+#if PS3
+    if(!strncmp(parent, "ntfs", 4) && parent[4] >= '0' && parent[4] <= '8' &&
+       parent[5] == ':' && parent[6] == '/') {
+      parent[5] = 0;
+      proto = parent;
+      parent += 7;
+    } else
+#endif
     proto = "file";
   }
 

@@ -60,6 +60,25 @@ ntfs_scandir(fa_protocol_t *fap, fa_dir_t *fd,
 	     const char *url, char *errbuf, size_t errlen, int flags)
 {
   DIR_ITER *di = ps3ntfs_diropen(url);
+  if(di == NULL && url != NULL) {
+    char alt[URL_MAX];
+    const char *p = strstr(url, "://");
+    if(p != NULL && p[3] == '\0') {
+      /* Try single-slash root (e.g. "ntfs0:/") if "ntfs0://" failed. */
+      size_t plen = (size_t)(p - url);
+      if(plen + 3 < sizeof(alt)) {
+        memcpy(alt, url, plen);
+        alt[plen] = ':';
+        alt[plen + 1] = '/';
+        alt[plen + 2] = '\0';
+        di = ps3ntfs_diropen(alt);
+      }
+    }
+  }
+  if(di == NULL) {
+    snprintf(errbuf, errlen, "Unable to open NTFS directory %s", url ? url : "");
+    return -1;
+  }
   char filename[1024];
   char buf[URL_MAX];
   struct stat st;

@@ -141,11 +141,16 @@ unpack_audio(const char *url, pcm_sound_t *out)
 
     ctx->thread_count = 1;
     if(avcodec_open2(ctx, codec, NULL) < 0) {
-      TRACE(TRACE_ERROR, "audiotest", "Unable to codec");
+      TRACE(TRACE_ERROR, "audiotest", "Unable to open decoder for %s", url);
       avcodec_free_context(&ctx);
       continue;
     }
     break;
+  }
+
+  if(ctx == NULL) {
+    fa_libav_close_format(fctx, 0);
+    return -1;
   }
 
   AVFrame *frame = av_frame_alloc();
@@ -166,15 +171,36 @@ unpack_audio(const char *url, pcm_sound_t *out)
       if(avcodec_send_packet(ctx, &pkt) >= 0) {
         while(avcodec_receive_frame(ctx, frame) == 0) {
 	  int ns = frame->nb_samples * 2;
+	  int16_t *nd = realloc(out->data, sizeof(int16_t) * (out->samples + ns));
+	  if(nd == NULL) {
+	    av_frame_unref(frame);
+	    break;
+	  }
+	  out->data = nd;
 
-	  out->data = realloc(out->data, sizeof(int16_t) * (out->samples + ns));
-
-	  const int16_t *src = (const int16_t *)frame->data[0];
-
-	  for(int i = 0; i < frame->nb_samples; i++) {
-	    int16_t v = src[i];
-	    out->data[out->samples + i * 2 + 0] = v;
-	    out->data[out->samples + i * 2 + 1] = v;
+	  if(frame->format == AV_SAMPLE_FMT_FLTP) {
+	    const float *src = (const float *)frame->data[0];
+	    for(int i = 0; i < frame->nb_samples; i++) {
+	      float fv = src[i];
+	      if(fv > 1.0f) fv = 1.0f;
+	      else if(fv < -1.0f) fv = -1.0f;
+	      int16_t v = (int16_t)(fv * 32767.0f);
+	      out->data[out->samples + i * 2 + 0] = v;
+	      out->data[out->samples + i * 2 + 1] = v;
+	    }
+	  } else if(frame->format == AV_SAMPLE_FMT_S16P ||
+		    frame->format == AV_SAMPLE_FMT_S16) {
+	    const int16_t *src = (const int16_t *)frame->data[0];
+	    int stride = (frame->format == AV_SAMPLE_FMT_S16 &&
+			  frame->ch_layout.nb_channels > 0)
+			 ? frame->ch_layout.nb_channels : 1;
+	    for(int i = 0; i < frame->nb_samples; i++) {
+	      int16_t v = src[i * stride];
+	      out->data[out->samples + i * 2 + 0] = v;
+	      out->data[out->samples + i * 2 + 1] = v;
+	    }
+	  } else {
+	    memset(out->data + out->samples, 0, sizeof(int16_t) * ns);
 	  }
 	  out->samples += ns;
 	  av_frame_unref(frame);
@@ -218,28 +244,43 @@ test_generator_thread(void *aux)
   media_buf_t *mb = NULL;
   event_t *e;
   media_queue_t *mq = &mp->mp_audio;
-  pcm_sound_t voices[8];
-  AVFrame *frame = av_frame_alloc();
+  pcm_sound_t voices[8] = {{0}};
   const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_AC3);
+  if(codec == NULL) {
+    TRACE(TRACE_ERROR, "audiotest", "AC3 encoder not available");
+    return NULL;
+  }
   AVCodecContext *ctx = avcodec_alloc_context3(codec);
+  if(ctx == NULL)
+    return NULL;
 
-  ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+  ctx->sample_fmt  = AV_SAMPLE_FMT_FLTP;
   ctx->sample_rate = 48000;
+  ctx->bit_rate    = 384000;
   av_channel_layout_from_mask(&ctx->ch_layout, AV_CH_LAYOUT_5POINT1);
 
   ctx->thread_count = 1;
   if(avcodec_open2(ctx, codec, NULL) < 0) {
-    TRACE(TRACE_ERROR, "audio", "Unable to open encoder");
+    TRACE(TRACE_ERROR, "audiotest", "Unable to open AC3 encoder");
+    avcodec_free_context(&ctx);
     return NULL;
   }
 
-  float *genbuf[8];
-  for(int i = 0; i < 8; i++) {
-    genbuf[i] = av_malloc(ctx->frame_size * sizeof(float));
-    frame->data[i] = (void *)genbuf[i];
+  AVFrame *frame = av_frame_alloc();
+  if(frame == NULL) {
+    avcodec_free_context(&ctx);
+    return NULL;
   }
-
-  frame->nb_samples = ctx->frame_size;
+  frame->nb_samples  = ctx->frame_size > 0 ? ctx->frame_size : 1536;
+  frame->format      = ctx->sample_fmt;
+  frame->sample_rate = ctx->sample_rate;
+  if(av_channel_layout_copy(&frame->ch_layout, &ctx->ch_layout) < 0 ||
+     av_frame_get_buffer(frame, 0) < 0) {
+    TRACE(TRACE_ERROR, "audiotest", "Unable to allocate AC3 test frame");
+    av_frame_free(&frame);
+    avcodec_free_context(&ctx);
+    return NULL;
+  }
 
   media_codec_t *mc = media_codec_create(AV_CODEC_ID_AC3, 0,
 					 NULL, NULL, NULL, mp);
@@ -249,6 +290,8 @@ test_generator_thread(void *aux)
   mp_become_primary(mp);
 
   int sample = 0;
+  int64_t pts = 0;
+  const int nch = ctx->ch_layout.nb_channels;
 
   unpack_speaker_positions(voices);
 
@@ -256,28 +299,30 @@ test_generator_thread(void *aux)
 
     if(mb == NULL) {
       generator_t *g;
+      av_frame_make_writable(frame);
 
       switch(signal_type) {
 
       case 0:
-	for(int c = 0; c < 8; c++) {
-	  int z = ctx->frame_size;
-	  if(test_channels[c]) {
+	for(int c = 0; c < nch; c++) {
+	  float *dst = (float *)frame->data[c];
+	  int z = frame->nb_samples;
+	  if(test_channels[c] && voices[c].data != NULL && voices[c].samples > 0) {
 
 	    int j = sample & 0xffff;
-	    int to_copy = MIN(ctx->frame_size, (voices[c].samples - j));
+	    int to_copy = MIN(frame->nb_samples, (voices[c].samples - j));
 
 	    if(to_copy < 0)
 	      to_copy = 0;
 
 	    for(int i = 0; i < to_copy; i++) {
-	      genbuf[c][i] = voices[c].data[j+i] / 32767.0f;
+	      dst[i] = voices[c].data[j+i] / 32767.0f;
 	    }
-	    z = ctx->frame_size - to_copy;
+	    z = frame->nb_samples - to_copy;
 	  }
-	  memset(genbuf[c] + ctx->frame_size - z, 0, sizeof(float) * z);
+	  memset(dst + frame->nb_samples - z, 0, sizeof(float) * z);
 	}
-	sample += ctx->frame_size;
+	sample += frame->nb_samples;
 
 	goto encode;
 	
@@ -285,10 +330,10 @@ test_generator_thread(void *aux)
       case 2:  g = &gen_sinewave;   break;
       }
 	
-      for(int i = 0; i < ctx->frame_size; i++) {
+      for(int i = 0; i < frame->nb_samples; i++) {
 	float x = g(sample);
-	for(int c = 0; c < 8; c++) {
-	  genbuf[c][i] = test_channels[c] ? x : 0;
+	for(int c = 0; c < nch; c++) {
+	  ((float *)frame->data[c])[i] = test_channels[c] ? x : 0.0f;
 	}
 	sample++;
       }
@@ -296,12 +341,21 @@ test_generator_thread(void *aux)
     encode:
       {
         AVPacket *pkt_alloc = av_packet_alloc();
+        frame->pts = pts;
+        pts += frame->nb_samples;
         int r = avcodec_send_frame(ctx, frame);
-        if(r >= 0 && avcodec_receive_packet(ctx, pkt_alloc) == 0) {
-	  mb = media_buf_from_avpkt_unlocked(mp, pkt_alloc);
-	  av_packet_unref(pkt_alloc);
-        } else {
-	  sleep(1);
+        if(r >= 0) {
+          int rr = avcodec_receive_packet(ctx, pkt_alloc);
+          if(rr == 0) {
+            mb = media_buf_from_avpkt_unlocked(mp, pkt_alloc);
+            av_packet_unref(pkt_alloc);
+          } else if(rr != AVERROR(EAGAIN)) {
+            TRACE(TRACE_ERROR, "audiotest", "AC3 receive_packet failed: %d", rr);
+            sleep(1);
+          }
+        } else if(r != AVERROR(EAGAIN)) {
+          TRACE(TRACE_ERROR, "audiotest", "AC3 send_frame failed: %d", r);
+          sleep(1);
         }
         av_packet_free(&pkt_alloc);
       }
@@ -328,9 +382,7 @@ test_generator_thread(void *aux)
     event_release(e);
   }  
   av_frame_free(&frame);
-
-  for(int i = 0; i < 8; i++)
-    av_freep(&genbuf[i]);
+  avcodec_free_context(&ctx);
 
   for(int i = 0; i < 8; i++)
     free(voices[i].data);

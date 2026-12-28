@@ -227,30 +227,37 @@ subtitle_provider_unregister(subtitle_provider_t *sp)
  * return 1 if the subtitle filename matches the video filename
  */
 static int
-fs_sub_match(const char *video, const char *sub)
+fs_sub_match_name(const char *video, const char *sub)
 {
-  // Get last path component of sub to form a filename
-  sub = strrchr(sub, '/');
-  if(sub == NULL)
-    return 0;
-  sub++;
-
   int vl = strlen(video);
   int sl = strlen(sub);
 
   if(sl >= vl && sub[vl] == '.' && !strncasecmp(sub, video, vl))
     return 1;
 
-  char *x = strrchr(sub, '.');
+  const char *x = strrchr(sub, '.');
   if(x != NULL) {
-    size_t off = x - sub;
-    if(vl > off) {
+    size_t off = (size_t)(x - sub);
+    if(vl > (int)off) {
       if((video[off] == '.' || video[off] == ' ') &&
 	 !strncasecmp(sub, video, off))
 	return 1;
     }
   }
   return 0;
+}
+
+static int
+fs_sub_match(const char *video, const char *sub, const char *sub_filename)
+{
+  if(sub_filename != NULL && sub_filename[0] != '\0' &&
+     fs_sub_match_name(video, sub_filename))
+    return 1;
+
+  // Get last path component of sub URL to form a filename
+  const char *base = strrchr(sub, '/');
+  base = (base != NULL) ? (base + 1) : sub;
+  return fs_sub_match_name(video, base);
 }
 
 
@@ -272,10 +279,10 @@ check_subtitle_file(sub_scanner_t *ss,
 
   if(match_result == -1) {
 
-    base_score += fs_sub_match(video_filename, sub_url);
+    base_score += fs_sub_match(video_filename, sub_url, sub_filename);
 
   } else {
-    if(fs_sub_match(video_filename, sub_url) != match_result)
+    if(fs_sub_match(video_filename, sub_url, sub_filename) != match_result)
       return;
   }
 
@@ -361,6 +368,26 @@ fs_sub_scan_dir(sub_scanner_t *ss, const char *url, const char *video,
   if((fd = fa_scandir(url, errbuf, sizeof(errbuf))) == NULL) {
     TRACE(TRACE_DEBUG, "Video", "Unable to scan %s for subtitles: %s",
 	  url, errbuf);
+    if(sp1->sp_enabled) {
+      /* Fallback: directly probe same-name sibling files if directory
+         listing fails (e.g. restricted root directory). */
+      static const char *const exts[] = {
+        ".srt", ".ass", ".ssa", ".vtt", ".webvtt", ".txt", ".sub", ".mpl"
+      };
+      char sub_url[URL_MAX];
+      char sub_name[1024];
+      size_t ulen = strlen(url);
+      const char *sep = (ulen > 0 && url[ulen - 1] == '/') ? "" : "/";
+      for(size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+        fa_stat_t st;
+        snprintf(sub_url, sizeof(sub_url), "%s%s%s%s", url, sep, video, exts[i]);
+        if(fa_stat(sub_url, &st, NULL, 0) == 0 && st.fs_type == CONTENT_FILE) {
+          snprintf(sub_name, sizeof(sub_name), "%s%s", video, exts[i]);
+          check_subtitle_file(ss, sub_name, sub_url, video,
+                              subtitle_score(sp1), 1, sp1->sp_autosel, lang);
+        }
+      }
+    }
     return;
   }
 
@@ -466,17 +493,22 @@ sub_scanner_thread(void *aux)
   hts_mutex_unlock(&subtitle_provider_mutex);
 
   char *fname = mystrdupa(ss->ss_url);
-  fname = strrchr(fname, '/') ?: fname;
-  fname++;
+  char *slash = strrchr(fname, '/');
+  if(slash != NULL)
+    fname = slash + 1;
   char *dot = strrchr(fname, '.');
   if(dot)
     *dot = 0;
 
   if(!(ss->ss_beflags & BACKEND_VIDEO_NO_FS_SCAN)) {
     char parent[URL_MAX];
-    if(!fa_parent(parent, sizeof(parent), ss->ss_url))
+    if(!fa_parent(parent, sizeof(parent), ss->ss_url)) {
+      TRACE(TRACE_DEBUG, "Subscanner",
+            "Scanning parent=%s for video=%s (url=%s)",
+            parent, fname, ss->ss_url);
       fs_sub_scan_dir(ss, parent, fname, 0, 2,
 		      sp_same_filename, sp_any_filename, NULL);
+    }
   }
 
   hts_mutex_lock(&subtitle_provider_mutex);
@@ -515,7 +547,7 @@ sub_scanner_t *
 sub_scanner_create(const char *url, prop_t *proproot,
 		   const video_args_t *va, int duration)
 {
-  int noscan = va->title == NULL && va->imdb == NULL && !va->hash_valid;
+  int noscan = url == NULL && va->title == NULL && va->imdb == NULL && !va->hash_valid;
 
   TRACE(TRACE_DEBUG, "Subscanner",
         "%s subtitle scan for %s (imdbid:%s) "
@@ -825,38 +857,38 @@ subtitles_init_providers(prop_concat_t *pc)
 
   //------------------------------------------------
 
-  sp_embedded =
-    subtitle_provider_create("showtime_embedded_subs",
-                             _p("Subtitles embedded in video file"),
-                             400000, "video", 1, 1);
-
-  //------------------------------------------------
-
   sp_same_filename =
     subtitle_provider_create("showtime_same_filename",
                              _p("Subtitles with matching filename in same folder as video"),
-                             500000, "subtitle", 1, 1);
+                             300000, "subtitle", 1, 1);
 
   //------------------------------------------------
 
   sp_any_filename =
     subtitle_provider_create("showtime_any_filename",
                              _p("Any subtitle in same folder as video"),
-                             501000, "subtitle", 0, 1);
+                             310000, "subtitle", 0, 1);
 
   //------------------------------------------------
 
   sp_central_dir_same_filename =
     subtitle_provider_create("showtime_central_dir_same_filename",
                              _p("Subtitles with matching filename in central folder"),
-                             502000, "subtitle", 1, 1);
+                             320000, "subtitle", 1, 1);
 
   //------------------------------------------------
 
   sp_central_dir_any_filename =
     subtitle_provider_create("showtime_central_dir_any_filename",
                              _p("Any subtitle in central folder"),
-                             503000, "subtitle", 0, 1);
+                             330000, "subtitle", 0, 1);
+
+  //------------------------------------------------
+
+  sp_embedded =
+    subtitle_provider_create("showtime_embedded_subs",
+                             _p("Subtitles embedded in video file"),
+                             500000, "video", 1, 1);
 
 
   int prio = 0;

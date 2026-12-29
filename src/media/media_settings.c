@@ -354,6 +354,122 @@ mp_settings_init(media_pipe_t *mp, const char *url, const char *dir_url,
                    NULL);
   }
 
+#if PLATFORM_PS3
+  setting_create(SETTING_SEPARATOR, mp->mp_setting_video_root, 0,
+                 SETTING_GROUP(&mp->mp_settings_video),
+                 NULL);
+
+  p = make_dir_setting(SETTING_BOOL, "vividfilter", &mp->mp_settings_video_dir,
+                       dir_url, video_settings.vividfilter_setting, mp);
+
+  setting_create(SETTING_BOOL, mp->mp_setting_video_root,
+                 SETTINGS_INITIAL_UPDATE,
+                 SETTING_MUTEX(mp),
+                 SETTING_LOCKMGR(mp_lockmgr),
+                 SETTING_TITLE(_p("Vivid color filter")),
+                 SETTING_WRITE_PROP(prop_create(c, "vividfilter")),
+                 SETTING_KVSTORE(url, "vividfilter"),
+                 SETTING_GROUP(&mp->mp_settings_video),
+                 SETTING_INHERIT(p),
+                 NULL);
+
+  p = make_dir_setting(SETTING_INT, "brightness", &mp->mp_settings_video_dir,
+                       dir_url, video_settings.brightness_setting, mp);
+
+  setting_create(SETTING_INT, mp->mp_setting_video_root,
+                 SETTINGS_INITIAL_UPDATE,
+                 SETTING_TITLE(_p("Brightness")),
+                 SETTING_RANGE(-10, 10),
+                 SETTING_STEP(1),
+                 SETTING_MUTEX(mp),
+                 SETTING_LOCKMGR(mp_lockmgr),
+                 SETTING_WRITE_PROP(prop_create(c, "brightness")),
+                 SETTING_KVSTORE(url, "brightness"),
+                 SETTING_GROUP(&mp->mp_settings_video),
+                 SETTING_INHERIT(p),
+                 NULL);
+
+  p = make_dir_setting(SETTING_INT, "contrast", &mp->mp_settings_video_dir,
+                       dir_url, video_settings.contrast_setting, mp);
+
+  setting_create(SETTING_INT, mp->mp_setting_video_root,
+                 SETTINGS_INITIAL_UPDATE,
+                 SETTING_TITLE(_p("Contrast")),
+                 SETTING_RANGE(-10, 10),
+                 SETTING_STEP(1),
+                 SETTING_MUTEX(mp),
+                 SETTING_LOCKMGR(mp_lockmgr),
+                 SETTING_WRITE_PROP(prop_create(c, "contrast")),
+                 SETTING_KVSTORE(url, "contrast"),
+                 SETTING_GROUP(&mp->mp_settings_video),
+                 SETTING_INHERIT(p),
+                 NULL);
+
+  p = make_dir_setting(SETTING_INT, "saturation", &mp->mp_settings_video_dir,
+                       dir_url, video_settings.saturation_setting, mp);
+
+  setting_create(SETTING_INT, mp->mp_setting_video_root,
+                 SETTINGS_INITIAL_UPDATE,
+                 SETTING_TITLE(_p("Saturation")),
+                 SETTING_RANGE(-10, 10),
+                 SETTING_STEP(1),
+                 SETTING_MUTEX(mp),
+                 SETTING_LOCKMGR(mp_lockmgr),
+                 SETTING_WRITE_PROP(prop_create(c, "saturation")),
+                 SETTING_KVSTORE(url, "saturation"),
+                 SETTING_GROUP(&mp->mp_settings_video),
+                 SETTING_INHERIT(p),
+                 NULL);
+
+  p = make_dir_setting(SETTING_INT, "temperature", &mp->mp_settings_video_dir,
+                       dir_url, video_settings.temperature_setting, mp);
+
+  setting_create(SETTING_INT, mp->mp_setting_video_root,
+                 SETTINGS_INITIAL_UPDATE,
+                 SETTING_TITLE(_p("Temperature")),
+                 SETTING_RANGE(-10, 10),
+                 SETTING_STEP(1),
+                 SETTING_MUTEX(mp),
+                 SETTING_LOCKMGR(mp_lockmgr),
+                 SETTING_WRITE_PROP(prop_create(c, "temperature")),
+                 SETTING_KVSTORE(url, "temperature"),
+                 SETTING_GROUP(&mp->mp_settings_video),
+                 SETTING_INHERIT(p),
+                 NULL);
+
+  p = make_dir_setting(SETTING_INT, "gamma", &mp->mp_settings_video_dir,
+                       dir_url, video_settings.gamma_setting, mp);
+
+  setting_create(SETTING_INT, mp->mp_setting_video_root,
+                 SETTINGS_INITIAL_UPDATE,
+                 SETTING_TITLE(_p("Gamma")),
+                 SETTING_RANGE(-10, 10),
+                 SETTING_STEP(1),
+                 SETTING_MUTEX(mp),
+                 SETTING_LOCKMGR(mp_lockmgr),
+                 SETTING_WRITE_PROP(prop_create(c, "gamma")),
+                 SETTING_KVSTORE(url, "gamma"),
+                 SETTING_GROUP(&mp->mp_settings_video),
+                 SETTING_INHERIT(p),
+                 NULL);
+
+  p = make_dir_setting(SETTING_INT, "sharpen", &mp->mp_settings_video_dir,
+                       dir_url, video_settings.sharpen_setting, mp);
+
+  setting_create(SETTING_INT, mp->mp_setting_video_root,
+                 SETTINGS_INITIAL_UPDATE,
+                 SETTING_TITLE(_p("Sharpen")),
+                 SETTING_RANGE(0, 10),
+                 SETTING_STEP(1),
+                 SETTING_MUTEX(mp),
+                 SETTING_LOCKMGR(mp_lockmgr),
+                 SETTING_WRITE_PROP(prop_create(c, "sharpen")),
+                 SETTING_KVSTORE(url, "sharpen"),
+                 SETTING_GROUP(&mp->mp_settings_video),
+                 SETTING_INHERIT(p),
+                 NULL);
+#endif
+
   setting_create(SETTING_SEPARATOR, mp->mp_setting_video_root, 0,
                  SETTING_GROUP(&mp->mp_settings_video),
                  NULL);

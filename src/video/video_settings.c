@@ -76,6 +76,76 @@ video_settings_init(void)
                  NULL);
 #endif
 
+#if PLATFORM_PS3
+  video_settings.vividfilter_setting =
+    setting_create(SETTING_BOOL, s, SETTINGS_INITIAL_UPDATE,
+                   SETTING_TITLE(_p("Vivid color filter")),
+                   SETTING_VALUE(0),
+                   SETTING_STORE("videoplayback", "vividfilter"),
+                   SETTING_VALUE_ORIGIN("global"),
+                   NULL);
+
+  video_settings.brightness_setting =
+    setting_create(SETTING_INT, s, SETTINGS_INITIAL_UPDATE,
+                   SETTING_TITLE(_p("Brightness")),
+                   SETTING_RANGE(-10, 10),
+                   SETTING_STEP(1),
+                   SETTING_VALUE(0),
+                   SETTING_STORE("videoplayback", "brightness"),
+                   SETTING_VALUE_ORIGIN("global"),
+                   NULL);
+
+  video_settings.contrast_setting =
+    setting_create(SETTING_INT, s, SETTINGS_INITIAL_UPDATE,
+                   SETTING_TITLE(_p("Contrast")),
+                   SETTING_RANGE(-10, 10),
+                   SETTING_STEP(1),
+                   SETTING_VALUE(0),
+                   SETTING_STORE("videoplayback", "contrast"),
+                   SETTING_VALUE_ORIGIN("global"),
+                   NULL);
+
+  video_settings.saturation_setting =
+    setting_create(SETTING_INT, s, SETTINGS_INITIAL_UPDATE,
+                   SETTING_TITLE(_p("Saturation")),
+                   SETTING_RANGE(-10, 10),
+                   SETTING_STEP(1),
+                   SETTING_VALUE(0),
+                   SETTING_STORE("videoplayback", "saturation"),
+                   SETTING_VALUE_ORIGIN("global"),
+                   NULL);
+
+  video_settings.temperature_setting =
+    setting_create(SETTING_INT, s, SETTINGS_INITIAL_UPDATE,
+                   SETTING_TITLE(_p("Temperature")),
+                   SETTING_RANGE(-10, 10),
+                   SETTING_STEP(1),
+                   SETTING_VALUE(0),
+                   SETTING_STORE("videoplayback", "temperature"),
+                   SETTING_VALUE_ORIGIN("global"),
+                   NULL);
+
+  video_settings.gamma_setting =
+    setting_create(SETTING_INT, s, SETTINGS_INITIAL_UPDATE,
+                   SETTING_TITLE(_p("Gamma")),
+                   SETTING_RANGE(-10, 10),
+                   SETTING_STEP(1),
+                   SETTING_VALUE(0),
+                   SETTING_STORE("videoplayback", "gamma"),
+                   SETTING_VALUE_ORIGIN("global"),
+                   NULL);
+
+  video_settings.sharpen_setting =
+    setting_create(SETTING_INT, s, SETTINGS_INITIAL_UPDATE,
+                   SETTING_TITLE(_p("Sharpen")),
+                   SETTING_RANGE(0, 10),
+                   SETTING_STEP(1),
+                   SETTING_VALUE(0),
+                   SETTING_STORE("videoplayback", "sharpen"),
+                   SETTING_VALUE_ORIGIN("global"),
+                   NULL);
+#endif
+
   video_settings.vzoom_setting =
     setting_create(SETTING_INT, s, SETTINGS_INITIAL_UPDATE,
                    SETTING_TITLE(_p("Video zoom")),

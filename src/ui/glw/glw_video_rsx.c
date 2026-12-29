@@ -230,6 +230,90 @@ surface_init(glw_video_t *gv, glw_video_surface_t *gvs)
  * @param args Video context pointer (glw_video_t*).
  * @param rj Render job descriptor.
  */
+/**
+ * Patch a float4 constant directly into the RSX fragment program ucode using
+ * the const offset table and 16-bit half-word swap (RSX microcode endianness).
+ * Matches another_pcsx_rearmed_for_ps3's proven color_patch_one() pattern.
+ */
+static int
+cc_patch_const(rsx_fp_t *rfp, const rsxProgramConst *c, const float v[4])
+{
+  if(rfp == NULL || c == NULL || rfp->rfp_binary == NULL || rfp->rfp_ucode_size == 0)
+    return 0;
+
+  const rsxConstOffsetTable *t =
+    (const rsxConstOffsetTable *)((const uint8_t *)rfp->rfp_binary + c->index);
+  if(t->num > 4096)
+    return 0;
+
+  uint32_t w[4];
+  for(int i = 0; i < 4; i++) {
+    uint32_t x;
+    memcpy(&x, &v[i], 4);
+    w[i] = (x << 16) | (x >> 16);
+  }
+
+  uint8_t *base = rsx_to_ppu(rfp->rfp_rsx_location);
+  int changed = 0;
+  for(uint32_t i = 0; i < t->num; i++) {
+    uint32_t off = t->offset[i];
+    if(off + 16 > rfp->rfp_ucode_size)
+      continue;
+    if(memcmp(base + off, w, 16) != 0) {
+      memcpy(base + off, w, 16);
+      uintptr_t a = (uintptr_t)(base + off) & ~(uintptr_t)127;
+      uintptr_t e = (uintptr_t)(base + off + 16);
+      for(; a < e; a += 128)
+        __asm__ volatile("dcbst 0,%0" :: "r"(a) : "memory");
+      changed = 1;
+    }
+  }
+  return changed;
+}
+
+static void
+gv_cc_apply_to_fp(glw_backend_root_t *be, rsx_fp_t *rfp, const glw_video_t *gv)
+{
+  if(rfp == NULL || (rfp->rfp_u_cc_params == NULL &&
+                     rfp->rfp_u_cc_extra == NULL &&
+                     rfp->rfp_u_cc_texel == NULL))
+    return;
+
+  const int cur[9] = {
+    gv->gv_brightness, gv->gv_contrast, gv->gv_saturation, gv->gv_temperature,
+    gv->gv_gamma, gv->gv_sharpen, gv->gv_vividfilter ? 1 : 0,
+    gv->gv_width, gv->gv_height
+  };
+  if(rfp->rfp_cc_valid && memcmp(rfp->rfp_cc_last, cur, sizeof(cur)) == 0)
+    return;
+
+  /* Wait briefly for RSX to finish consuming prior commands before patching ucode */
+  gcmControlRegister volatile *ctrl = gcmGetControlRegister();
+  if(ctrl != NULL) {
+    for(int i = 0; i < 16 && ctrl->get != ctrl->put; i++)
+      usleep(1000);
+  }
+
+  float p4[4] = { (float)cur[0], (float)cur[1], (float)cur[2], (float)cur[3] };
+  float e4[4] = { (float)cur[5] * 0.2f, (float)cur[4], (float)cur[6], 0.0f };
+  float t4[4] = {
+    cur[7] > 0 ? 1.0f / (float)cur[7] : 0.0f,
+    cur[8] > 0 ? 1.0f / (float)cur[8] : 0.0f,
+    0.0f, 0.0f
+  };
+
+  int changed = 0;
+  changed |= cc_patch_const(rfp, rfp->rfp_u_cc_params, p4);
+  changed |= cc_patch_const(rfp, rfp->rfp_u_cc_extra,  e4);
+  changed |= cc_patch_const(rfp, rfp->rfp_u_cc_texel,  t4);
+  if(changed) {
+    __asm__ volatile("sync" ::: "memory");
+    be->be_fp_current = NULL; /* Force rsxLoadFragmentProgramLocation to re-read ucode */
+  }
+  memcpy(rfp->rfp_cc_last, cur, sizeof(cur));
+  rfp->rfp_cc_valid = 1;
+}
+
 static void
 glw_video_rsx_load_uniforms(glw_root_t *gr, glw_program_t *gp, void *args,
                             const glw_render_job_t *rj)
@@ -537,9 +621,19 @@ yuvp_render(glw_video_t *gv, glw_rctx_t *rc)
   glw_renderer_vtx_st(&gv->gv_quad,  2, 1, 0 + yshift_a);
   glw_renderer_vtx_st(&gv->gv_quad,  3, 0, 0 + yshift_a);
 
+  const int use_cc = (gv->gv_vividfilter | gv->gv_brightness | gv->gv_contrast |
+                      gv->gv_saturation | gv->gv_temperature | gv->gv_gamma |
+                      gv->gv_sharpen) != 0;
+  const int use_sharp = (gv->gv_sharpen > 0);
+
   if(sb != NULL) {
 
-    gp = &gbr->be_yuv2rgb_2f;
+    if(use_cc && use_sharp && gbr->be_yuv2rgb_2f_ccs.gp_fragment_program != NULL)
+      gp = &gbr->be_yuv2rgb_2f_ccs;
+    else if(use_cc && gbr->be_yuv2rgb_2f_cc.gp_fragment_program != NULL)
+      gp = &gbr->be_yuv2rgb_2f_cc;
+    else
+      gp = &gbr->be_yuv2rgb_2f;
 
     const float yshift_b = (-0.5 * sb->gvs_yshift) / (float)sb->gvs_height[0];
 
@@ -549,8 +643,16 @@ yuvp_render(glw_video_t *gv, glw_rctx_t *rc)
     glw_renderer_vtx_st2(&gv->gv_quad, 3, 0, 0 + yshift_b);
 
   } else {
-    gp = &gbr->be_yuv2rgb_1f;
+    if(use_cc && use_sharp && gbr->be_yuv2rgb_1f_ccs.gp_fragment_program != NULL)
+      gp = &gbr->be_yuv2rgb_1f_ccs;
+    else if(use_cc && gbr->be_yuv2rgb_1f_cc.gp_fragment_program != NULL)
+      gp = &gbr->be_yuv2rgb_1f_cc;
+    else
+      gp = &gbr->be_yuv2rgb_1f;
   }
+
+  if(use_cc)
+    gv_cc_apply_to_fp(gbr, gp->gp_fragment_program, gv);
 
   gv->gv_gpa.gpa_prog = gp;
 

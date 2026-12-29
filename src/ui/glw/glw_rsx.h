@@ -75,10 +75,16 @@ typedef struct glw_rsx_vp {
 typedef struct glw_rsx_fp {
   rsxFragmentProgram *rfp_binary;          /**< Parsed fragment program binary structure */
   int                 rfp_rsx_location;    /**< Microcode memory offset in RSX GDDR3 RAM */
+  uint32_t            rfp_ucode_size;      /**< Microcode byte size */
+  int                 rfp_cc_valid;        /**< Non-zero when rfp_cc_last matches VRAM */
+  int                 rfp_cc_last[9];      /**< Last patched CC sliders + frame w,h */
 
   rsxProgramConst    *rfp_u_color;         /**< Color modulation constant descriptor */
   rsxProgramConst    *rfp_u_color_matrix;  /**< Color conversion matrix constant descriptor */
   rsxProgramConst    *rfp_u_blend;         /**< Video blend parameter constant descriptor */
+  rsxProgramConst    *rfp_u_cc_params;     /**< Color correction params (b,c,s,t) */
+  rsxProgramConst    *rfp_u_cc_extra;      /**< Color correction extra (sharp,gamma,vivid,0) */
+  rsxProgramConst    *rfp_u_cc_texel;      /**< Luma texel step (1/w,1/h,0,0) */
 
   int                 rfp_texunit[6];      /**< Texture sampler unit binding slots */
 
@@ -111,6 +117,10 @@ typedef struct glw_backend_root {
 
   struct glw_program be_yuv2rgb_1f;        /**< 1-field YUV to RGB color conversion shader */
   struct glw_program be_yuv2rgb_2f;        /**< 2-field deinterlacing YUV to RGB shader */
+  struct glw_program be_yuv2rgb_1f_cc;     /**< 1-field YUV to RGB + color correction shader */
+  struct glw_program be_yuv2rgb_2f_cc;     /**< 2-field YUV to RGB + color correction shader */
+  struct glw_program be_yuv2rgb_1f_ccs;    /**< 1-field YUV to RGB + color correction + sharpen */
+  struct glw_program be_yuv2rgb_2f_ccs;    /**< 2-field YUV to RGB + color correction + sharpen */
 
   rsx_fp_t *be_fp_tex_stencil;             /**< Textured stencil mask fragment program */
   rsx_fp_t *be_fp_flat_stencil;            /**< Flat stencil mask fragment program */

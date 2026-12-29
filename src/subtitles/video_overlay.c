@@ -52,31 +52,37 @@ video_subtitles_lavc(media_pipe_t *mp, media_buf_t *mb,
   av_init_packet(&avpkt);
   avpkt.data = mb->mb_data;
   avpkt.size = mb->mb_size;
+  avpkt.pts  = mb->mb_pts;
+  avpkt.dts  = mb->mb_dts;
 
-  if(avcodec_decode_subtitle2(ctx, &sub, &got_sub, &avpkt) < 1 || !got_sub)
+  if(avcodec_decode_subtitle2(ctx, &sub, &got_sub, &avpkt) < 0 || !got_sub)
     return;
+
+  int64_t start = (mb->mb_pts == PTS_UNSET) ?
+    PTS_UNSET : mb->mb_pts + (int64_t)sub.start_display_time * 1000LL;
 
   vo = calloc(1, sizeof(video_overlay_t));
   vo->vo_type = VO_TIMED_FLUSH;
-  vo->vo_start = mb->mb_pts + (int64_t)sub.start_display_time * 1000LL;
+  vo->vo_start = start;
   video_overlay_enqueue(mp, vo);
 
-  if(sub.num_rects > 0)
-  {
-
+  if(sub.num_rects > 0) {
     for(i = 0; i < sub.num_rects; i++) {
       AVSubtitleRect *r = sub.rects[i];
 
       switch(r->type) {
 
       case SUBTITLE_BITMAP:
+		if(r->w <= 0 || r->h <= 0 || r->data[0] == NULL || r->data[1] == NULL)
+		  break;
+
 		vo = calloc(1, sizeof(video_overlay_t));
 
-		vo->vo_start = mb->mb_pts + (int64_t)sub.start_display_time * 1000LL;
-		if(sub.end_display_time == UINT32_MAX || sub.end_display_time == 0)
-		  vo->vo_stop = PTS_UNSET;
-		else
-		  vo->vo_stop = mb->mb_pts + (int64_t)sub.end_display_time * 1000LL;
+		vo->vo_start = start;
+		vo->vo_stop  = (mb->mb_pts == PTS_UNSET ||
+				sub.end_display_time == UINT32_MAX ||
+				sub.end_display_time == 0) ?
+		  PTS_UNSET : mb->mb_pts + (int64_t)sub.end_display_time * 1000LL;
 
 		vo->vo_canvas_width  = ctx->width ? ctx->width : 1920;
 		vo->vo_canvas_height = ctx->height ? ctx->height : 1080;
@@ -115,13 +121,13 @@ video_subtitles_lavc(media_pipe_t *mp, media_buf_t *mb,
 		video_overlay_enqueue(mp, vo);
 		break;
 
-		  case SUBTITLE_ASS:
+      case SUBTITLE_ASS:
 		sub_ass_render(mp, r->ass,
 				   ctx->subtitle_header, ctx->subtitle_header_size,
 				   mb->mb_font_context);
 		break;
 
-		  default:
+      default:
 		break;
       }
     }

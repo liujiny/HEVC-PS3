@@ -24,6 +24,12 @@
 #include <assert.h>
 
 #include <sysmodule/sysmodule.h>
+#include <sys/prx.h>
+/* PSL1GHT shares the __LV2_PRX_H__ guard between sys/prx.h and lv2/prx.h. */
+sysPrxId sysPrxLoadModule(const char *path, sysPrxFlags flags,
+                          sysPrxLoadModuleOption *opt);
+s32 sysPrxStartModule(sysPrxId id, size_t args, void *argp, s32 *modres,
+                      sysPrxFlags flags, sysPrxStartModuleOption *opt);
 
 /**
  * @brief Accurate H.264 Video Decoder Information Descriptor (CellVdecAvcInfo).
@@ -85,6 +91,11 @@ static inline uint32_t init_opd32(opd32 *out_opd, void *func_ptr)
   out_opd->rtoc = (uint32_t)opd[1];
   return (uint32_t)(uintptr_t)out_opd;
 }
+
+#define VDEC_CODEC_TYPE_VC1   3
+#define VDEC_VC1_AP_L3        8
+#define VDEC_VC1_AP_L4        9
+#define SYSMODULE_VDEC_AL     0x2b
 
 #define vdec_type _vdec_type
 #define vdec_attr _vdec_attr
@@ -278,6 +289,16 @@ typedef struct vdec_decoder {
   int h264_nonref_count;
   int notified_mitigation;
 
+  int vc1_width;
+  int vc1_height;
+  int vc1_dar_num;
+  int vc1_dar_den;
+  int vc1_duration;
+  int64_t vc1_next_pts;
+  uint8_t *vc1_seqhdr;
+  size_t vc1_seqhdr_size;
+  int vc1_seqhdr_injected;
+
   uint8_t *au_buf;
   size_t au_buf_size;
 
@@ -287,6 +308,17 @@ typedef struct vdec_decoder {
 static HTS_LWMUTEX_DECL(ps3_codec_sysmodule_mutex);
 static int vdec_mpeg2_loaded = -1;
 static int vdec_h264_loaded = -1;
+static int vdec_vc1_loaded = -1;
+
+static size_t
+vc1_find_sc(const uint8_t *buf, size_t size)
+{
+  for(size_t i = 0; i + 3 <= size; i++) {
+    if(buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)
+      return i;
+  }
+  return size;
+}
 
 /**
  *
@@ -335,7 +367,7 @@ release_picture(vdec_pic_t *vp)
 static vdec_pic_t *
 alloc_picture(vdec_decoder_t *vdd, int width, int height)
 {
-  vdec_pic_t *vp = malloc(sizeof(vdec_pic_t));
+  vdec_pic_t *vp = calloc(1, sizeof(vdec_pic_t));
   if(unlikely(vp == NULL))
     return NULL;
 
@@ -402,6 +434,9 @@ reset_active_pictures(vdec_decoder_t *vdd, const char *reason, int marked)
   while((vp = LIST_FIRST(&vdd->pictures)) != NULL)
     release_picture(vp);
   vdd->num_pictures = 0;
+  vdd->max_order = -1;
+  vdd->flush_to = -1;
+  vdd->vc1_next_pts = AV_NOPTS_VALUE;
   hts_mutex_unlock(&vdd->mtx);
 }
 
@@ -521,6 +556,7 @@ picture_out(vdec_decoder_t *vdd)
     reset_active_pictures(vdd, "stream flush", 0);
     vdd->pending_flush = 0;
     vdd->max_order = -1;
+    vdd->flush_to = -1;
   }
 
   int64_t pts;
@@ -621,6 +657,70 @@ picture_out(vdec_decoder_t *vdd)
 
     order = vdd->order_base;
     vdd->order_base++;
+
+  } else if(pi->codec_type == VDEC_CODEC_TYPE_VC1) {
+    const uint8_t *raw_info = (const uint8_t *)(intptr_t)pi->codec_specific_addr;
+
+    int w = vdd->vc1_width > 0 ? vdd->vc1_width : 1920;
+    int h = vdd->vc1_height > 0 ? vdd->vc1_height : 1080;
+    if(raw_info != NULL) {
+      uint32_t iw = ((uint32_t)raw_info[0] << 24) | ((uint32_t)raw_info[1] << 16) |
+                    ((uint32_t)raw_info[2] << 8)  |  (uint32_t)raw_info[3];
+      uint32_t ih = ((uint32_t)raw_info[4] << 24) | ((uint32_t)raw_info[5] << 16) |
+                    ((uint32_t)raw_info[6] << 8)  |  (uint32_t)raw_info[7];
+      if(iw > 0 && iw <= 4096 && ih > 0 && ih <= 4096) {
+        w = (int)iw;
+        h = (int)ih;
+      }
+    }
+
+    int alloc_w = (w + 15) & ~15;
+    int alloc_h = (h + 15) & ~15;
+
+    vp = alloc_picture(vdd, alloc_w, alloc_h);
+    if(unlikely(vp == NULL)) {
+      vdec_get_picture(vdd->handle, &picfmt, NULL);
+      return;
+    }
+
+    if(pi->picture_size == (uint32_t)(w * h + (w * h) / 2)) {
+      int lumasize = w * h;
+      vp->fi.fi_pitch[0] = w;
+      vp->fi.fi_pitch[1] = w / 2;
+      vp->fi.fi_pitch[2] = w / 2;
+      vp->vp_offset[1] = vp->vp_offset[0] + lumasize;
+      vp->vp_offset[2] = vp->vp_offset[1] + lumasize / 4;
+    }
+
+    vp->fi.fi_color_space = COLOR_SPACE_UNSET;
+    vp->fi.fi_width = w;
+    vp->fi.fi_height = h;
+    vp->fi.fi_duration = vdd->vc1_duration > 0 ? vdd->vc1_duration : 41708;
+    vp->fi.fi_interlaced = 0;
+    vp->fi.fi_tff = 0;
+    vp->fi.fi_dar_num = vdd->vc1_dar_num > 0 ? vdd->vc1_dar_num : w;
+    vp->fi.fi_dar_den = vdd->vc1_dar_den > 0 ? vdd->vc1_dar_den : h;
+
+    /* libsvc1d already delivers pictures in display order (carrying each input
+     * packet's original userdata/DTS). Preserve FIFO output order like MPEG-2
+     * instead of re-sorting by DTS, which swaps B/P and B/I pairs back into
+     * decode order. When PTS is absent (WVC1 in MKV), synthesize monotonic
+     * display PTS from the initial DTS so timestamps don't jump backward. */
+    if(pts == AV_NOPTS_VALUE && dts != AV_NOPTS_VALUE) {
+      if(vdd->vc1_next_pts == AV_NOPTS_VALUE ||
+         llabs(dts - vdd->vc1_next_pts) > 500000)
+        vdd->vc1_next_pts = dts;
+      pts = vdd->vc1_next_pts;
+      vdd->vc1_next_pts += vp->fi.fi_duration;
+    } else if(pts != AV_NOPTS_VALUE) {
+      vdd->vc1_next_pts = pts + vp->fi.fi_duration;
+    }
+
+    order = vdd->order_base;
+    vdd->order_base++;
+
+    snprintf(metainfo, sizeof(metainfo),
+             "VC-1 %dx%d (Cell)", w, h);
 
   } else {
     vdec_h264_info *h264 = (void *)(intptr_t)pi->codec_specific_addr;
@@ -953,6 +1053,11 @@ submit_au(vdec_decoder_t *vdd, struct vdec_au *au, void *data, size_t len,
 	panic("Cell video decoder lockup");
       }
     }
+  } else {
+    TRACE(TRACE_ERROR, "VDEC",
+          "vdec_decode_au failed: 0x%08x (size=%u mode=%d)",
+          (unsigned int)r, (unsigned int)len, drop_non_ref);
+    vdd->submitted_au = 0;
   }
 
   if(data == NULL) {
@@ -1144,6 +1249,45 @@ decoder_decode(struct media_codec *mc, struct video_decoder *vd,
         vdd->annexb.extradata_injected = 1;
       }
     }
+  } else if(data != NULL && size > 0 && mc->codec_id == AV_CODEC_ID_VC1) {
+    int has_sc = (size >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1);
+    int has_seq = (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0x0f);
+    if(has_seq)
+      vdd->vc1_seqhdr_injected = 1;
+    int need_seq = (vdd->vc1_seqhdr != NULL && vdd->vc1_seqhdr_size > 0 &&
+                    !vdd->vc1_seqhdr_injected);
+    int need_frame_sc = !has_sc;
+
+    if(need_seq || need_frame_sc) {
+      size_t prefix_seq = need_seq ? vdd->vc1_seqhdr_size : 0;
+      size_t prefix_sc = need_frame_sc ? 4 : 0;
+      size_t total_size = prefix_seq + prefix_sc + size;
+      if(total_size > vdd->au_buf_size) {
+        uint8_t *new_buf = realloc(vdd->au_buf, total_size);
+        if(new_buf != NULL) {
+          vdd->au_buf = new_buf;
+          vdd->au_buf_size = total_size;
+        }
+      }
+      if(vdd->au_buf != NULL && total_size <= vdd->au_buf_size) {
+        size_t off = 0;
+        if(need_seq) {
+          memcpy(vdd->au_buf + off, vdd->vc1_seqhdr, vdd->vc1_seqhdr_size);
+          off += vdd->vc1_seqhdr_size;
+          vdd->vc1_seqhdr_injected = 1;
+        }
+        if(need_frame_sc) {
+          vdd->au_buf[off + 0] = 0x00;
+          vdd->au_buf[off + 1] = 0x00;
+          vdd->au_buf[off + 2] = 0x01;
+          vdd->au_buf[off + 3] = 0x0d;
+          off += 4;
+        }
+        memcpy(vdd->au_buf + off, data, size);
+        data = vdd->au_buf;
+        size = total_size;
+      }
+    }
   }
 
   int is_non_ref = (mc->codec_id == AV_CODEC_ID_H264 && data != NULL && size > 4 && h264_au_is_non_ref(data, size));
@@ -1209,6 +1353,8 @@ decoder_flush(struct media_codec *mc, struct video_decoder *vd)
   end_sequence_and_wait(vdd);
   vdec_start_sequence(vdd->handle);
   vdd->annexb.extradata_injected = 0;
+  vdd->vc1_seqhdr_injected = 0;
+  vdd->vc1_next_pts = AV_NOPTS_VALUE;
   vd->vd_nextpts = AV_NOPTS_VALUE;
   vdd->flush_to = -1;
   vdd->do_flush = 1;
@@ -1249,6 +1395,7 @@ decoder_close(struct media_codec *mc)
 
   prop_ref_dec(vdd->metainfo);
   h264_to_annexb_cleanup(&vdd->annexb);
+  free(vdd->vc1_seqhdr);
   free(vdd->au_buf);
   free(vdd);
   TRACE(TRACE_DEBUG, "VDEC", "Cell decoder closed");
@@ -1282,6 +1429,49 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
   int crop_bottom = 0;
 
   switch(mc->codec_id) {
+  case AV_CODEC_ID_WMV3:
+    TRACE(TRACE_INFO, "VDEC-VC1",
+          "WMV3 (Simple/Main) not yet wired to libsvc1d; falling back to SW");
+    return 1;
+
+  case AV_CODEC_ID_VC1: {
+    if(mcp != NULL && mcp->profile >= 0 && mcp->profile != AV_PROFILE_VC1_ADVANCED) {
+      TRACE(TRACE_INFO, "VDEC-VC1",
+            "Non-Advanced VC-1 profile %d not yet wired; falling back to SW",
+            mcp->profile);
+      return 1;
+    }
+
+    hts_lwmutex_lock(&ps3_codec_sysmodule_mutex);
+    if(vdec_vc1_loaded == -1) {
+      int al_ret = SysLoadModule(SYSMODULE_VDEC_AL);
+      int al_ok = (al_ret == 0 || (uint32_t)al_ret == 0x80012001);
+      int modres = 0;
+      sysPrxId prx_id = sysPrxLoadModule("/dev_flash/sys/external/libsvc1d.sprx", 0, NULL);
+      int start_ret = -1;
+      if(prx_id >= 0)
+        start_ret = sysPrxStartModule(prx_id, 0, NULL, &modres, 0, NULL);
+      TRACE(TRACE_INFO, "VDEC-VC1",
+            "Init: VDEC_AL=0x%08x libsvc1d id=0x%x start=0x%08x modres=0x%08x",
+            (unsigned int)al_ret, (unsigned int)prx_id,
+            (unsigned int)start_ret, (unsigned int)modres);
+      vdec_vc1_loaded = (al_ok && prx_id >= 0 && start_ret == 0);
+    }
+
+    if(!vdec_vc1_loaded) {
+      hts_lwmutex_unlock(&ps3_codec_sysmodule_mutex);
+      return no_lib(mp, "VC-1");
+    }
+    hts_lwmutex_unlock(&ps3_codec_sysmodule_mutex);
+
+    dec_type.codec_type = VDEC_CODEC_TYPE_VC1;
+    dec_type.profile_level = (mcp != NULL && (mcp->width > 1920 || mcp->height > 1088))
+      ? VDEC_VC1_AP_L4 : VDEC_VC1_AP_L3;
+    /* libsvc1d accepts at most 3 SPUs (4 returns CELL_VDEC_ERROR_ARG 0x80610101) */
+    spu_threads = 3;
+    break;
+  }
+
   case AV_CODEC_ID_MPEG1VIDEO:
   case AV_CODEC_ID_MPEG2VIDEO:
 
@@ -1474,7 +1664,9 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
   vdd->mem = (void *)(uint64_t)taddr;
 
   TRACE(TRACE_DEBUG, "VDEC", "Opening codec %s level %d using %d bytes of RAM",
-	mc->codec_id == AV_CODEC_ID_H264 ? "h264" : (mc->codec_id == AV_CODEC_ID_MPEG1VIDEO ? "MPEG1" : "MPEG2"),
+	mc->codec_id == AV_CODEC_ID_H264 ? "h264" :
+	(mc->codec_id == AV_CODEC_ID_VC1 ? "VC-1" :
+	 (mc->codec_id == AV_CODEC_ID_MPEG1VIDEO ? "MPEG1" : "MPEG2")),
 	dec_type.profile_level,
 	dec_attr.mem_size);
 
@@ -1518,7 +1710,41 @@ video_ps3_vdec_codec_create(media_codec_t *mc, const media_codec_params_t *mcp,
   if(mc->codec_id == AV_CODEC_ID_H264 && mcp != NULL && mcp->extradata_size)
     h264_to_annexb_init(&vdd->annexb, mcp->extradata, mcp->extradata_size);
 
+  if(mc->codec_id == AV_CODEC_ID_VC1 && mcp != NULL) {
+    vdd->vc1_width = mcp->width;
+    vdd->vc1_height = mcp->height;
+    vdd->vc1_dar_num = mcp->width;
+    vdd->vc1_dar_den = mcp->height;
+    if(mcp->sar_num > 0 && mcp->sar_den > 0) {
+      vdd->vc1_dar_num = mcp->width * mcp->sar_num;
+      vdd->vc1_dar_den = mcp->height * mcp->sar_den;
+    }
+    vdd->vc1_duration = 41708;
+    if(mcp->frame_rate_num > 0 && mcp->frame_rate_den > 0) {
+      int64_t dur = (1000000LL * mcp->frame_rate_den) / mcp->frame_rate_num;
+      if(dur >= 10000 && dur <= 100000)
+        vdd->vc1_duration = (int)dur;
+    }
+    if(mcp->extradata != NULL && mcp->extradata_size > 0) {
+      size_t off = vc1_find_sc(mcp->extradata, mcp->extradata_size);
+      if(off < (size_t)mcp->extradata_size) {
+        size_t sz = (size_t)mcp->extradata_size - off;
+        vdd->vc1_seqhdr = malloc(sz);
+        if(vdd->vc1_seqhdr != NULL) {
+          memcpy(vdd->vc1_seqhdr, mcp->extradata + off, sz);
+          vdd->vc1_seqhdr_size = sz;
+        }
+      }
+    }
+    TRACE(TRACE_DEBUG, "VDEC-VC1",
+          "Opened VC-1 AP %dx%d dur=%d us seqhdr=%u",
+          vdd->vc1_width, vdd->vc1_height, vdd->vc1_duration,
+          (unsigned int)vdd->vc1_seqhdr_size);
+  }
+
   vdd->max_order = -1;
+  vdd->flush_to = -1;
+  vdd->vc1_next_pts = AV_NOPTS_VALUE;
 
   hts_mutex_init(&vdd->mtx);
   hts_cond_init(&vdd->audone, &vdd->mtx);

@@ -674,11 +674,15 @@ load_fp(glw_root_t *gr, const char *filename)
 
   rfp->rfp_binary = fp;
   rfp->rfp_rsx_location = offset;
+  rfp->rfp_ucode_size = ucode_size;
 
   /* Resolve uniform parameter pointers for microcode uniform patching */
   rfp->rfp_u_color        = rsxFragmentProgramGetConst(fp, "u_color");
   rfp->rfp_u_color_matrix = rsxFragmentProgramGetConst(fp, "u_colormtx");
   rfp->rfp_u_blend        = rsxFragmentProgramGetConst(fp, "u_blend");
+  rfp->rfp_u_cc_params    = rsxFragmentProgramGetConst(fp, "u_cc_params");
+  rfp->rfp_u_cc_extra     = rsxFragmentProgramGetConst(fp, "u_cc_extra");
+  rfp->rfp_u_cc_texel     = rsxFragmentProgramGetConst(fp, "u_cc_texel");
 
   /* Cache texture sampler binding attribute indices */
   for(int i = 0; i < 6; i++) {
@@ -1139,6 +1143,16 @@ glw_rsx_init_context(glw_root_t *gr)
 
   be->be_yuv2rgb_1f.gp_fragment_program = load_fp(gr, "yuv2rgb_1f_norm.fp");
   be->be_yuv2rgb_2f.gp_fragment_program = load_fp(gr, "yuv2rgb_2f_norm.fp");
+
+  be->be_yuv2rgb_1f_cc.gp_vertex_program =
+  be->be_yuv2rgb_2f_cc.gp_vertex_program = be->be_yuv2rgb_1f.gp_vertex_program;
+  be->be_yuv2rgb_1f_cc.gp_fragment_program = load_fp(gr, "yuv2rgb_1f_cc.fp");
+  be->be_yuv2rgb_2f_cc.gp_fragment_program = load_fp(gr, "yuv2rgb_2f_cc.fp");
+
+  be->be_yuv2rgb_1f_ccs.gp_vertex_program =
+  be->be_yuv2rgb_2f_ccs.gp_vertex_program = be->be_yuv2rgb_1f.gp_vertex_program;
+  be->be_yuv2rgb_1f_ccs.gp_fragment_program = load_fp(gr, "yuv2rgb_1f_ccs.fp");
+  be->be_yuv2rgb_2f_ccs.gp_fragment_program = load_fp(gr, "yuv2rgb_2f_ccs.fp");
 
   return 0;
 }

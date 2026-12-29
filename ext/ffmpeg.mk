@@ -28,7 +28,7 @@ SUBTITLE_DECODERS = pgssub,dvbsub,dvdsub
 DEMUXERS = matroska,mov,avi,asf,mpegps,mpegts,mpegvideo,flv,ogg,wav,aac,mp3,ac3,eac3,dts,flac,ape,wv,tta,tak,shorten,rm,image2,image2pipe,gif,rawvideo,h264,hevc,m4v,vc1,srt,ass,webvtt,subviewer,av1,mlp,truehd,ivf,dv
 
 # Stream Parsers
-PARSERS = aac,aac_latm,ac3,dca,flac,h264,hevc,mjpeg,mpegaudio,mpegvideo,mpeg4video,opus,vorbis,vp8,vp9,av1
+PARSERS = aac,aac_latm,ac3,dca,flac,h264,hevc,mjpeg,mpegaudio,mpegvideo,mpeg4video,opus,vorbis,vp8,vp9,av1,dvdsub
 
 # SPDIF passthrough and capture muxers
 MUXERS = spdif,matroska

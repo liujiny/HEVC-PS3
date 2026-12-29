@@ -958,7 +958,11 @@ RSX_SHADERS = \
 	$(SHADERS_DIR)/f_flat_stencil.fp \
 	$(SHADERS_DIR)/f_tex_stencil_blur.fp \
 	$(SHADERS_DIR)/yuv2rgb_1f_norm.fp \
-	$(SHADERS_DIR)/yuv2rgb_2f_norm.fp
+	$(SHADERS_DIR)/yuv2rgb_2f_norm.fp \
+	$(SHADERS_DIR)/yuv2rgb_1f_cc.fp \
+	$(SHADERS_DIR)/yuv2rgb_2f_cc.fp \
+	$(SHADERS_DIR)/yuv2rgb_1f_ccs.fp \
+	$(SHADERS_DIR)/yuv2rgb_2f_ccs.fp
 
 $(SHADERS_DIR)/%.fp: res/shaders/glsl/%.glsl
 	@mkdir -p $(dir $@) $(BUILDDIR)

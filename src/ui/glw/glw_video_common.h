@@ -219,6 +219,15 @@ typedef struct glw_video {
   prop_sub_t *gv_hstretch_sub;
   prop_sub_t *gv_fstretch_sub;
   prop_sub_t *gv_vinterpolate_sub;
+#if PLATFORM_PS3
+  prop_sub_t *gv_vividfilter_sub;
+  prop_sub_t *gv_brightness_sub;
+  prop_sub_t *gv_contrast_sub;
+  prop_sub_t *gv_saturation_sub;
+  prop_sub_t *gv_temperature_sub;
+  prop_sub_t *gv_gamma_sub;
+  prop_sub_t *gv_sharpen_sub;
+#endif
 #endif
   float gv_vo_scaling;
   int gv_vo_displace_y;
@@ -232,6 +241,15 @@ typedef struct glw_video {
   int gv_hstretch;
   int gv_fstretch;
   int gv_vinterpolate;
+#if PLATFORM_PS3
+  int gv_vividfilter;
+  int gv_brightness;
+  int gv_contrast;
+  int gv_saturation;
+  int gv_temperature;
+  int gv_gamma;
+  int gv_sharpen;
+#endif
 
   // DVD SPU stuff
 

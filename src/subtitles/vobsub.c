@@ -578,10 +578,20 @@ vobsub_load(const char *json, char *errbuf, size_t errlen,
 
   vs->vs_parser = av_parser_init(AV_CODEC_ID_DVD_SUBTITLE);
   vs->vs_ctx = avcodec_alloc_context3(NULL);
-  if(vs->vs_ctx != NULL)
-    vs->vs_ctx->thread_count = 1;
+  if(vs->vs_parser == NULL || vs->vs_ctx == NULL) {
+    snprintf(errbuf, errlen, "Unable to initialize DVD subtitle parser");
+    av_parser_close(vs->vs_parser);
+    avcodec_free_context(&vs->vs_ctx);
+    buf_release(b);
+    free(vs);
+    return NULL;
+  }
+  vs->vs_ctx->codec_id = AV_CODEC_ID_DVD_SUBTITLE;
+  vs->vs_ctx->thread_count = 1;
 
   if((vs->vs_sub = fa_open(subfile, errbuf, errlen)) == NULL) {
+    av_parser_close(vs->vs_parser);
+    avcodec_free_context(&vs->vs_ctx);
     buf_release(b);
     free(vs);
     return NULL;
@@ -632,6 +642,7 @@ vobsub_load(const char *json, char *errbuf, size_t errlen,
 	ve->ve_pts  = ts;
 	ve->ve_fpos = fpos;
 	TAILQ_INSERT_TAIL(&vs->vs_entries, ve, ve_link);
+	write_stop = 1;
       } else {
 	if(write_stop)
 	  vs->vs_stop = fpos;

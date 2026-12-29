@@ -523,6 +523,15 @@ glw_video_dtor(glw_t *w)
   prop_unsubscribe(gv->gv_fstretch_sub);
   prop_unsubscribe(gv->gv_vo_on_video_sub);
   prop_unsubscribe(gv->gv_vinterpolate_sub);
+#if PLATFORM_PS3
+  prop_unsubscribe(gv->gv_vividfilter_sub);
+  prop_unsubscribe(gv->gv_brightness_sub);
+  prop_unsubscribe(gv->gv_contrast_sub);
+  prop_unsubscribe(gv->gv_saturation_sub);
+  prop_unsubscribe(gv->gv_temperature_sub);
+  prop_unsubscribe(gv->gv_gamma_sub);
+  prop_unsubscribe(gv->gv_sharpen_sub);
+#endif
 #endif
 
   free(gv->gv_current_url);
@@ -785,6 +794,63 @@ glw_video_ctor(glw_t *w)
 		   PROP_TAG_ROOT, c,
                    PROP_TAG_NAME("ctrl", "vinterpolate"),
 		   NULL);
+#if PLATFORM_PS3
+  gv->gv_vividfilter_sub =
+    prop_subscribe(0,
+		   PROP_TAG_SET_INT, &gv->gv_vividfilter,
+		   PROP_TAG_COURIER, w->glw_root->gr_courier,
+		   PROP_TAG_ROOT, c,
+                   PROP_TAG_NAME("ctrl", "vividfilter"),
+		   NULL);
+
+  gv->gv_brightness_sub =
+    prop_subscribe(0,
+		   PROP_TAG_SET_INT, &gv->gv_brightness,
+		   PROP_TAG_COURIER, w->glw_root->gr_courier,
+		   PROP_TAG_ROOT, c,
+                   PROP_TAG_NAME("ctrl", "brightness"),
+		   NULL);
+
+  gv->gv_contrast_sub =
+    prop_subscribe(0,
+		   PROP_TAG_SET_INT, &gv->gv_contrast,
+		   PROP_TAG_COURIER, w->glw_root->gr_courier,
+		   PROP_TAG_ROOT, c,
+                   PROP_TAG_NAME("ctrl", "contrast"),
+		   NULL);
+
+  gv->gv_saturation_sub =
+    prop_subscribe(0,
+		   PROP_TAG_SET_INT, &gv->gv_saturation,
+		   PROP_TAG_COURIER, w->glw_root->gr_courier,
+		   PROP_TAG_ROOT, c,
+                   PROP_TAG_NAME("ctrl", "saturation"),
+		   NULL);
+
+  gv->gv_temperature_sub =
+    prop_subscribe(0,
+		   PROP_TAG_SET_INT, &gv->gv_temperature,
+		   PROP_TAG_COURIER, w->glw_root->gr_courier,
+		   PROP_TAG_ROOT, c,
+                   PROP_TAG_NAME("ctrl", "temperature"),
+		   NULL);
+
+  gv->gv_gamma_sub =
+    prop_subscribe(0,
+		   PROP_TAG_SET_INT, &gv->gv_gamma,
+		   PROP_TAG_COURIER, w->glw_root->gr_courier,
+		   PROP_TAG_ROOT, c,
+                   PROP_TAG_NAME("ctrl", "gamma"),
+		   NULL);
+
+  gv->gv_sharpen_sub =
+    prop_subscribe(0,
+		   PROP_TAG_SET_INT, &gv->gv_sharpen,
+		   PROP_TAG_COURIER, w->glw_root->gr_courier,
+		   PROP_TAG_ROOT, c,
+                   PROP_TAG_NAME("ctrl", "sharpen"),
+		   NULL);
+#endif
 #endif
 }
 

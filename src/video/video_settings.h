@@ -31,6 +31,15 @@ struct video_settings {
   struct setting *stretch_horizontal_setting;
   struct setting *stretch_fullscreen_setting;
   struct setting *vinterpolate_setting;
+#if PLATFORM_PS3
+  struct setting *vividfilter_setting;
+  struct setting *brightness_setting;
+  struct setting *contrast_setting;
+  struct setting *saturation_setting;
+  struct setting *temperature_setting;
+  struct setting *gamma_setting;
+  struct setting *sharpen_setting;
+#endif
 
   enum {
     VIDEO_RESUME_NO = 0,
